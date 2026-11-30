@@ -888,14 +888,14 @@
       <div class="card-titulo">Registrar veículo CIF</div>
       <div class="card-body">
         <p style="font-size:0.82rem;color:var(--muted);margin-bottom:12px;">
-          Para CIF, preencha os dados completos. Para aproveitar os dados da Fila FOB, clique na placa correspondente na lista abaixo.
+        Para CIF, preencha os dados completos. A Fila FOB abaixo mostra somente veículos liberados para a Fila 2.
         </p>
         <button type="button" class="btn-registrar" onclick="abrirCadastroCif()">+ Registrar CIF</button>
       </div>
     </div>
 
     <div class="card">
-      <div class="card-titulo">Veículos CIF/FOB no pátio</div>
+      <div class="card-titulo">Fila 2 — veículos liberados para carregamento</div>
       <div class="card-body">
         <div id="lista-carga"><div class="lista-vazia">Carregando...</div></div>
       </div>
@@ -1421,108 +1421,60 @@ async function obterFilaFob() {
       }).join("");
     }
 
-    /* ── RENDERIZAR CARGA CIF/FOB ─────────── */
-    async function renderizarCarga(dadosPre) {
-      const el    = document.getElementById("lista-carga");
-      let dados;
-      try {
-        dados = dadosPre || await obterAgendamentos();
-      } catch (e) {
-        el.innerHTML = `<div class="lista-vazia">Não foi possível carregar os veículos CIF/FOB.</div>`;
-        return;
-      }
-
+    /* ── RENDERIZAR FILA 2 CIF/FOB ────────── */
+    async function renderizarCarga() {
+      const el = document.getElementById("lista-carga");
       let filaInfo;
       try {
         filaInfo = await obterFilaFob();
       } catch (e) {
-        filaInfo = { itens: [], aviso: e.message || 'Não foi possível carregar a fila FOB.' };
+        filaInfo = { itens: [], aviso: e.message || 'Não foi possível carregar a Fila 2.' };
       }
 
-      const cifFob = dados
-        .filter(a =>
-          ["CIF","FOB"].includes((a.tipo_operacao || "").toUpperCase()) &&
-          !["cancelado","finalizado"].includes(a.status)
-        )
-        .sort((a, b) => new Date(`${a.data} ${a.hora}`) - new Date(`${b.data} ${b.hora}`));
-
       filaFobAtual = filaInfo.itens.filter(item =>
-        ['aguardando', 'chamado', 'carregando'].includes(item.status)
+        ['fila_2', 'chamado_carga', 'carregando'].includes(item.status)
       );
-
-      const veiculosHtml = cifFob.map(item => {
-        const perm     = calcularPermanencia(item.hora_entrada || item.hora);
-        const permHTML = perm
-          ? `<span class="permanencia ${perm.alerta ? 'alerta' : ''}">⏱ ${perm.texto}</span>`
-          : "";
-
-        let produtosHTML = "";
-        try {
-          const prods = JSON.parse(item.produto || "[]");
-          if (Array.isArray(prods)) {
-            produtosHTML = prods.map(p =>
-              `<span class="item-produto">${simplificarProduto(p.produto)}</span>
-               ${p.quantidade ? `<span style="font-size:0.7rem;color:var(--muted)">${p.quantidade}</span>` : ''}
-               ${p.nf ? `<span style="font-size:0.7rem;color:var(--muted)">NF:${p.nf}</span>` : ''}`
-            ).join(' · ');
-          } else {
-            produtosHTML = `<span class="item-produto">${simplificarProduto(item.produto)}</span>`;
-          }
-        } catch {
-          produtosHTML = `<span class="item-produto">${simplificarProduto(item.produto)}</span>`;
-        }
-
-        return `
-          <div class="item-veiculo status-${item.status}">
-            <div class="item-info">
-              <span class="item-placa">${item.placa}</span>
-              ${item.motorista ? `<span class="item-motorista nome-motorista">👤 ${item.motorista}</span>` : ''}
-              <span class="item-hora legenda-fila">Entrada: ${item.hora_entrada || item.hora}</span>
-              <span class="badge" style="background:#e8f0fb;color:#1a4a7a;">${item.tipo_operacao}</span>
-              ${permHTML}
-            </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">${produtosHTML}</div>
-            <div class="item-resumo">${item.transportadora || ''}</div>
-            <div class="item-acoes">
-              ${item.status === 'agendado'      ? `<button class="btn-acao btn-chamar"   onclick="acao('${item.id}','chamar')">CHAMAR TV</button>` : ''}
-              ${item.status === 'chamando'       ? `<button class="btn-acao btn-descarga"  onclick="acao('${item.id}','descarregando')">CARREGANDO</button>` : ''}
-              ${['chamando','descarregando','agendado'].includes(item.status) ? `<button class="btn-acao btn-finalizar" onclick="acao('${item.id}','finalizar')">FINALIZAR</button>` : ''}
-              <button class="btn-acao btn-cancelar" onclick="if(confirm('Cancelar?')) acao('${item.id}','cancelar')">CANCELAR</button>
-              <button class="btn-acao btn-triagem" onclick="abrirTriagem('${item.placa}', '${item.id}')">🔍 TRIAGEM</button>
-            </div>
-          </div>`;
-      }).join("");
 
       const filaHtml = filaFobAtual.map(item => {
         const id = Number(item.id);
         const idValido = Number.isSafeInteger(id) && id > 0;
         const placa = escaparHtmlPortaria(item.placa);
-        const jaNoPatio = cifFob.some(veiculo =>
-          String(veiculo.placa || '').replace(/[^A-Z0-9]/gi, '').toUpperCase() ===
-          String(item.placa || '').replace(/[^A-Z0-9]/gi, '').toUpperCase()
-        );
-        const acoesFila = idValido ? [
-          ['chamado', 'CHAMAR TV', 'btn-chamar'],
-          ['carregando', 'CARREGANDO', 'btn-descarga'],
-          ['finalizado', 'FINALIZAR', 'btn-finalizar'],
-          ['ausente', 'AUSENTE', 'btn-ausente'],
-          ['cancelado', 'CANCELAR', 'btn-cancelar']
-        ].filter(acao => acao[0] !== item.status)
+        const acoesPorStatus = {
+          fila_2: [
+            ['chamado_carga', 'CHAMAR CARGA', 'btn-chamar'],
+            ['carregando', 'CARREGANDO', 'btn-descarga'],
+            ['ausente', 'AUSENTE', 'btn-ausente'],
+            ['cancelado', 'CANCELAR', 'btn-cancelar']
+          ],
+          chamado_carga: [
+            ['fila_2', 'RETIRAR CHAMADO', 'btn-chamar'],
+            ['carregando', 'CARREGANDO', 'btn-descarga'],
+            ['carregado', 'CARREGADO', 'btn-finalizar'],
+            ['ausente', 'AUSENTE', 'btn-ausente'],
+            ['cancelado', 'CANCELAR', 'btn-cancelar']
+          ],
+          carregando: [
+            ['fila_2', 'VOLTAR À FILA 2', 'btn-chamar'],
+            ['carregado', 'CARREGADO', 'btn-finalizar'],
+            ['cancelado', 'CANCELAR', 'btn-cancelar']
+          ]
+        };
+        const acoesFila = idValido ? (acoesPorStatus[item.status] || [])
           .map(acao => `<button type="button" class="btn-acao ${acao[2]}" onclick="alterarStatusFila(${id}, '${acao[0]}', this)">${acao[1]}</button>`)
           .join('') : '';
-        const botaoCadastro = idValido && !jaNoPatio
+        const botaoCadastro = idValido
           ? `<button type="button" class="btn-acao btn-salvar" onclick="abrirCadastroFob(${id})">CADASTRAR FOB</button>`
           : '';
-        const classeStatusFila = item.status === 'chamado'
+        const classeStatusFila = item.status === 'chamado_carga'
           ? 'status-chamando'
           : item.status === 'carregando' ? 'status-descarregando' : 'status-agendado';
-        const badgeStatusFila = item.status === 'chamado'
-          ? '<span class="badge badge-chamando">CHAMADO</span>'
+        const badgeStatusFila = item.status === 'chamado_carga'
+          ? '<span class="badge badge-chamando">CHAMADO PARA CARGA</span>'
           : item.status === 'carregando'
             ? '<span class="badge badge-descarregando">CARREGANDO</span>'
-            : '<span class="badge badge-agendado">AGUARDANDO</span>';
+            : '<span class="badge badge-agendado">LIBERADO PARA FILA 2</span>';
         const badges = [
-          '<span class="badge badge-fila-fob">FILA FOB</span>',
+          '<span class="badge badge-fila-fob">FILA 2 · FOB</span>',
           badgeStatusFila,
           item.retido_de
             ? `<span class="badge ${item.revalidado === true ? 'badge-finalizado' : 'badge-agendado'}">${item.revalidado === true ? 'REVALIDADO' : 'AGUARDANDO REVALIDAÇÃO'}</span>`
@@ -1530,7 +1482,6 @@ async function obterFilaFob() {
           item.em_contingencia === true
             ? '<span class="badge badge-chamando">CONTINGÊNCIA</span>'
             : '',
-          jaNoPatio ? '<span class="badge badge-agendado">JÁ NO PÁTIO</span>' : ''
         ].filter(Boolean).join(' ');
 
         return `
@@ -1542,14 +1493,14 @@ async function obterFilaFob() {
               ${badges}
               <span class="permanencia">#${escaparHtmlPortaria(item.posicao || '—')}</span>
             </div>
-            <div class="item-resumo">${jaNoPatio ? 'Veículo já registrado no pátio; as ações da fila continuam disponíveis.' : 'Use os botões abaixo para cadastrar a entrada ou atualizar o status da fila.'}</div>
+            <div class="item-resumo">Veículo liberado para carregamento pela gestão da fila.</div>
             <div class="item-acoes">${botaoCadastro}${acoesFila}</div>
           </div>`;
       }).join("");
 
-      const vazioHtml = cifFob.length || filaFobAtual.length
+      const vazioHtml = filaFobAtual.length
         ? ''
-        : '<div class="lista-vazia">Nenhum veículo CIF/FOB no pátio ou aguardando na fila.</div>';
+        : '<div class="lista-vazia">Nenhum veículo liberado na Fila 2.</div>';
       const avisoFilaHtml = filaInfo.aviso
   ? `<div class="item-resumo" role="status">${escaparHtmlPortaria(filaInfo.aviso)}</div>`
   : '';
@@ -1562,10 +1513,10 @@ const formChaveHtml = filaInfo.semChave
      </div>`
   : '';
 
-// não apagar o campo enquanto a pessoa digita/cola (a lista recarrega a cada 15s)
-if (document.activeElement && document.activeElement.id === 'portaria-chave-input') return;
+// Preserve o campo de chave enquanto a pessoa digita/cola durante atualizações SSE.
+      if (document.activeElement && document.activeElement.id === 'portaria-chave-input') return;
 
-el.innerHTML = veiculosHtml + filaHtml + vazioHtml + avisoFilaHtml + formChaveHtml;
+      el.innerHTML = filaHtml + vazioHtml + avisoFilaHtml + formChaveHtml;
     }
     /* ── VASILHAME ─────────────────────────── */
     const vasilhameState = {};
@@ -2110,12 +2061,34 @@ el.innerHTML = veiculosHtml + filaHtml + vazioHtml + avisoFilaHtml + formChaveHt
       let dados;
       try { dados = await obterAgendamentos(); } catch (e) { return; }
       renderizarDescarga(dados);
-      renderizarCarga(dados);
+      renderizarCarga();
+    }
+
+    let filaEventSource = null;
+    let filaReconnectTimer = null;
+    let filaSseJaConectou = false;
+
+    function conectarEventosFilaPortaria() {
+      if (filaEventSource) filaEventSource.close();
+      if (filaReconnectTimer) clearTimeout(filaReconnectTimer);
+
+      filaEventSource = new EventSource('/api/fila/eventos');
+      filaEventSource.onopen = function() {
+        if (filaSseJaConectou) renderizarCarga();
+        filaSseJaConectou = true;
+      };
+      filaEventSource.addEventListener('fila-update', function() {
+        renderizarCarga();
+      });
+      filaEventSource.onerror = function() {
+        if (filaEventSource) filaEventSource.close();
+        filaReconnectTimer = setTimeout(conectarEventosFilaPortaria, 3000);
+      };
     }
 
     setInterval(atualizarRelogio, 1000);
-    setInterval(() => renderizarCarga(), 15000);
     conectarSse();
+    conectarEventosFilaPortaria();
 
     document.getElementById('cif-placa')?.addEventListener('input', function() {
       this.value = this.value.toUpperCase().replace(/[^A-Z0-9]/g, '');

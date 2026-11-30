@@ -504,7 +504,25 @@
       if (filaTvIniciada) return;
       filaTvIniciada = true;
       atualizarFilaFobTV();
-      setInterval(atualizarFilaFobTV, 15000);
+      conectarSseFilaTV();
+    }
+
+    let filaSseConnection = null;
+    let filaSseReconnectTimer = null;
+
+    function conectarSseFilaTV() {
+      if (filaSseConnection) filaSseConnection.close();
+      if (filaSseReconnectTimer) clearTimeout(filaSseReconnectTimer);
+
+      filaSseConnection = new EventSource('/api/fila/eventos');
+      filaSseConnection.onopen = atualizarFilaFobTV;
+      filaSseConnection.addEventListener('fila-update', function () {
+        atualizarFilaFobTV();
+      });
+      filaSseConnection.onerror = function () {
+        if (filaSseConnection) filaSseConnection.close();
+        filaSseReconnectTimer = setTimeout(conectarSseFilaTV, 3000);
+      };
     }
 
     let sseConnection = null;

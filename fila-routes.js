@@ -69,6 +69,29 @@ const ORDEM_F2 = `${TIER}, COALESCE(liberado_guiche_em, registrado_em), id`;
 
 module.exports = function montarFila(app, pool, verificarAcesso) {
   const router = express.Router();
+  const filaSseClients = new Set();
+
+  function broadcastFilaUpdate(type, placa) {
+    const placaNormalizada = placa ? normPlaca(placa) : null;
+    const payload = JSON.stringify({
+      type,
+      placa: placaNormalizada,
+      ts: Date.now()
+    });
+    const message = `event: fila-update\ndata: ${payload}\n\n`;
+
+    for (const client of Array.from(filaSseClients)) {
+      if (placaNormalizada && client.placa && client.placa !== placaNormalizada) continue;
+      try {
+        client.res.write(message);
+      } catch (e) {
+        clearInterval(client.heartbeat);
+        filaSseClients.delete(client);
+        client.res.end();
+      }
+    }
+  }
+
   router.use(express.json({ limit: '10kb' }));
   router.use((req, res, next) => {
     res.set('Cache-Control', 'no-store');
@@ -494,6 +517,36 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
 
   // ---------- MOTORISTA (PWA) ----------
 
+  router.get('/eventos', (req, res) => {
+    const placa = req.query.placa ? normPlaca(req.query.placa) : null;
+    if (req.query.placa && !placa) {
+      return res.status(400).json({ erro: 'Placa inválida.' });
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    res.write(': connected\n\n');
+
+    const client = { res, placa: placa || null, heartbeat: null };
+    client.heartbeat = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch (e) {
+        clearInterval(client.heartbeat);
+        filaSseClients.delete(client);
+        res.end();
+      }
+    }, 15000);
+    filaSseClients.add(client);
+
+    req.on('close', () => {
+      clearInterval(client.heartbeat);
+      filaSseClients.delete(client);
+    });
+  });
+
   router.get('/meu-status', async (req, res) => {
     try {
       const placa = normPlaca(req.query.placa);
@@ -567,6 +620,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         await logar(client, ins.rows[0].id, null, 'fila_1', 'Entrada pelo PWA', 'motorista');
       });
 
+      broadcastFilaUpdate('entrar-fob', placa);
       res.json(await montarEstado(pool, placa));
     } catch (e) {
       responderErro(res, e, 'fila entrar-fob');
@@ -579,6 +633,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       return res.status(400).json({ erro: 'Placa inválida.' });
     }
     try {
+      let mudou = false;
       await comTravaDaPlaca(placa, async (client) => {
         const { rows } = await client.query(
           `SELECT id, status FROM fila_motoristas
@@ -600,7 +655,9 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
           [rows[0].id]
         );
         await logar(client, rows[0].id, rows[0].status, 'cancelado', 'Desistência do motorista', 'motorista');
+        mudou = true;
       });
+      if (mudou) broadcastFilaUpdate('desistir', placa);
       res.json(await montarEstado(pool, placa));
     } catch (e) {
       responderErro(res, e, 'fila desistir');
@@ -652,6 +709,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
           'motorista'
         );
       });
+      broadcastFilaUpdate('finalizar-entrega', placa);
       res.json({ ok: true, status: 'vazio', placa });
     } catch (e) {
       responderErro(res, e, 'fila finalizar-entrega');
@@ -694,6 +752,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         );
         await logar(client, rows[0].id, 'entrega_concluida', 'carregado', 'Entrega desfeita pelo motorista', 'motorista');
       });
+      broadcastFilaUpdate('desfazer-entrega', placa);
       res.json(await montarEstado(pool, placa));
     } catch (e) {
       responderErro(res, e, 'fila desfazer-entrega');
@@ -725,6 +784,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       if (!u.rowCount) {
         return res.status(404).json({ erro: 'Nenhuma retenção pendente de revalidação encontrada para esta placa.' });
       }
+      broadcastFilaUpdate('revalidar', placa);
       res.json(await montarEstado(pool, placa));
     } catch (e) {
       responderErro(res, e, 'fila revalidar');
@@ -768,6 +828,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         return res.status(400).json({ erro: 'Informe o nome do operador.' });
       }
 
+      const modoAtual = await obterModo();
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
@@ -785,6 +846,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
           afetados = upd.rowCount || 0;
         }
         await client.query('COMMIT');
+        if (modoAtual.modo !== novoModo) broadcastFilaUpdate('modo');
         res.json({ ok: true, modo: novoModo, afetados_aguardando: afetados });
       } catch (e) {
         await client.query('ROLLBACK').catch(() => {});
@@ -898,7 +960,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       await assegurarBanco();
       await client.query('BEGIN');
       const atual = await client.query(
-        `SELECT status, chamadas_guiche FROM fila_motoristas WHERE id = $1 FOR UPDATE`,
+        `SELECT placa, status, chamadas_guiche FROM fila_motoristas WHERE id = $1 FOR UPDATE`,
         [id]
       );
       if (!atual.rowCount) {
@@ -944,6 +1006,8 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         op
       );
       await client.query('COMMIT');
+      const placaAtual = atual.rows[0].placa || null;
+      if (placaAtual) broadcastFilaUpdate('status', placaAtual);
       res.json({ ok: true, status: novo, chamadas_guiche: chamadas, derrubado });
     } catch (e) {
       await client.query('ROLLBACK').catch(() => {});
@@ -996,6 +1060,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         await logar(client, ins.rows[0].id, null, 'fila_2', 'Cadastro direto na Fila 2 pelo painel', op);
         return ins.rows[0].id;
       });
+      broadcastFilaUpdate('novo-fila2', placa);
       res.json({ ok: true, id, estado: await montarEstado(pool, placa) });
     } catch (e) {
       responderErro(res, e, 'fila novo-fila2');
@@ -1070,6 +1135,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
          RETURNING placa, ${fmt('ate', 'DD/MM/YYYY HH24:MI')} AS ate_txt`,
         [placa, ate.toISOString(), mot, op]
       );
+      broadcastFilaUpdate('bloqueio', placa);
       res.json({ ok: true, placa: rows[0].placa, ate: rows[0].ate_txt });
     } catch (e) {
       responderErro(res, e, 'fila bloquear');
@@ -1088,6 +1154,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       if (!r.rowCount) {
         return res.status(404).json({ erro: 'Esta placa não tem bloqueio ativo.' });
       }
+      broadcastFilaUpdate('desbloqueio', placa);
       res.json({ ok: true, placa });
     } catch (e) {
       responderErro(res, e, 'fila desbloquear');

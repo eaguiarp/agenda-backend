@@ -470,7 +470,25 @@
 
   obterOperador();
   carregar();
-  setInterval(carregar, 15000);
+
+  var filaEventSource = null;
+  var filaReconnectTimer = null;
+  function conectarEventosFila() {
+    if (filaEventSource) filaEventSource.close();
+    if (filaReconnectTimer) clearTimeout(filaReconnectTimer);
+    filaEventSource = new EventSource('/api/fila/eventos');
+    filaEventSource.addEventListener('fila-update', function () {
+      carregar();
+    });
+    filaEventSource.onopen = function () {
+      carregar();
+    };
+    filaEventSource.onerror = function () {
+      if (filaEventSource) filaEventSource.close();
+      filaReconnectTimer = setTimeout(conectarEventosFila, 3000);
+    };
+  }
+  conectarEventosFila();
 })();
 </script>
 </body>

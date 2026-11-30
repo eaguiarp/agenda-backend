@@ -161,6 +161,9 @@
   var $ = function (id) { return document.getElementById(id); };
   var TELAS = ['carregando', 'erro', 'revalidacao', 'form', 'telaFila1', 'telaFila2', 'telaCarregado'];
   var pollTimer = null;
+  var filaEventSource = null;
+  var filaReconnectTimer = null;
+  var filaPlacaMonitorada = '';
   var ultimaChamadaAlertada = 0;
 
   function mostrar(id) {
@@ -206,6 +209,15 @@
 
   function limparPerfilParaTroca() {
     clearInterval(pollTimer);
+    if (filaEventSource) {
+      filaEventSource.close();
+      filaEventSource = null;
+    }
+    if (filaReconnectTimer) {
+      clearTimeout(filaReconnectTimer);
+      filaReconnectTimer = null;
+    }
+    filaPlacaMonitorada = '';
     try { localStorage.removeItem('fila_motorista_perfil'); } catch (e) {}
     $('placa').value = '';
     $('nome').value = '';
@@ -235,8 +247,28 @@
   }
 
   function iniciarMonitoramento(placa) {
-    clearInterval(pollTimer);
-    pollTimer = setInterval(function () { consultarStatusPlaca(placa, true); }, 12000);
+    var normalizada = normalizarPlaca(placa);
+    filaPlacaMonitorada = normalizada;
+    if (filaReconnectTimer) {
+      clearTimeout(filaReconnectTimer);
+      filaReconnectTimer = null;
+    }
+    if (filaEventSource) filaEventSource.close();
+
+    if (!normalizada) return;
+    filaEventSource = new EventSource('/api/fila/eventos?placa=' + encodeURIComponent(normalizada));
+    filaEventSource.addEventListener('fila-update', function () {
+      consultarStatusPlaca(filaPlacaMonitorada, true);
+    });
+    filaEventSource.onopen = function () {
+      consultarStatusPlaca(filaPlacaMonitorada, true);
+    };
+    filaEventSource.onerror = function () {
+      if (filaEventSource) filaEventSource.close();
+      filaReconnectTimer = setTimeout(function () {
+        iniciarMonitoramento(filaPlacaMonitorada);
+      }, 3000);
+    };
   }
 
   // Renderiza o estado exato retornado pelo backend para a placa
@@ -371,6 +403,15 @@
   // Botões para trocar/consultar outra placa
   ['btnTrocarF1', 'btnTrocarF2', 'btnTrocarCarregado'].forEach(function (id) {
     $(id).addEventListener('click', limparPerfilParaTroca);
+  });
+
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && filaPlacaMonitorada) {
+      consultarStatusPlaca(filaPlacaMonitorada, true);
+    }
+  });
+  window.addEventListener('online', function () {
+    if (filaPlacaMonitorada) iniciarMonitoramento(filaPlacaMonitorada);
   });
 
   // Submit: Entrar na Fila 1 (somente se status for Vazio)
