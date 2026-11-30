@@ -67,7 +67,7 @@ const TIER = `
 const ORDEM_F1 = `${TIER}, registrado_em, id`;
 const ORDEM_F2 = `${TIER}, COALESCE(liberado_guiche_em, registrado_em), id`;
 
-module.exports = function montarFila(app, pool) {
+module.exports = function montarFila(app, pool, verificarAcesso) {
   const router = express.Router();
   router.use(express.json({ limit: '10kb' }));
   router.use((req, res, next) => {
@@ -206,12 +206,32 @@ module.exports = function montarFila(app, pool) {
     }
   };
 
-  const exigirAdmin = (req, res, next) => {
+  const exigirAdmin = async (req, res, next) => {
     if (igual(req.headers['x-fila-admin'], cfg.adminKey)) {
-      next();
-    } else {
-      res.status(401).json({ erro: 'Chave de acesso inválida.' });
+      req.usuarioFila = null;
+      return next();
     }
+
+    const header = String(req.headers.authorization || '');
+    if (header.toLowerCase().startsWith('basic ') && verificarAcesso) {
+      try {
+        const decoded = Buffer.from(header.slice(6).trim(), 'base64').toString('utf8');
+        const sep = decoded.indexOf(':');
+        if (sep >= 0) {
+          const usuario = decoded.slice(0, sep);
+          const senha = decoded.slice(sep + 1);
+          const autorizado = await verificarAcesso(usuario, senha, 2);
+          if (autorizado) {
+            req.usuarioFila = usuario;
+            return next();
+          }
+        }
+      } catch (e) {
+        console.error('fila auth basic', e);
+      }
+    }
+
+    res.status(401).json({ erro: 'Autenticação inválida.' });
   };
 
   // ---------- RELÓGIO / MODO ----------
@@ -734,7 +754,7 @@ module.exports = function montarFila(app, pool) {
       await processarCiclo();
       const rel = await infoRelogio();
       const novoModo = String((req.body && req.body.modo) || '').trim().toLowerCase();
-      const op = String((req.body && req.body.operador) || '').trim().slice(0, 60);
+      const op = String(req.usuarioFila || (req.body && req.body.operador) || '').trim().slice(0, 60);
 
       if (rel.hora < 6 || rel.hora >= 18) {
         return res.status(403).json({
@@ -864,7 +884,7 @@ module.exports = function montarFila(app, pool) {
     if (!TRANSICOES[status]) {
       return res.status(400).json({ erro: 'Status inválido.' });
     }
-    const op = String(operador || '').trim().slice(0, 60);
+    const op = String(req.usuarioFila || operador || '').trim().slice(0, 60);
     if (!op) {
       return res.status(400).json({ erro: 'Informe o nome do operador.' });
     }
@@ -941,7 +961,7 @@ module.exports = function montarFila(app, pool) {
     const placa = normPlaca(b.placa);
     const nome = String(b.nome || '').trim().replace(/\s+/g, ' ').slice(0, 40);
     const pedido = String(b.pedido || '').trim().slice(0, 30) || null;
-    const op = String(b.operador || '').trim().slice(0, 60);
+    const op = String(req.usuarioFila || b.operador || '').trim().slice(0, 60);
 
     if (!RE_PLACA.test(placa)) {
       return res.status(400).json({ erro: 'Placa inválida. Exemplos: ABC1234 ou ABC1D23.' });
@@ -1006,7 +1026,7 @@ module.exports = function montarFila(app, pool) {
   router.post('/bloquear', exigirAdmin, async (req, res) => {
     const b = req.body || {};
     const placa = normPlaca(b.placa);
-    const op = String(b.operador || '').trim().slice(0, 60);
+    const op = String(req.usuarioFila || b.operador || '').trim().slice(0, 60);
     const mot = String(b.motivo || '').trim().slice(0, 300);
 
     if (!RE_PLACA.test(placa)) {

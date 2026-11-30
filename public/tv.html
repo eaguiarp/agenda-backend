@@ -7,7 +7,6 @@
   <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600;700&display=swap" rel="stylesheet">
   <link href="https://fonts.googleapis.com/css2?family=Roboto+Condensed:wght@700&display=swap" rel="stylesheet">
   <style>
-    
     :root {
       --bg: #0a0a0a; --surface: #111111; --surface2: #181818;
       --border: #2a2a2a; --accent: #f0b429; --green: #00e676;
@@ -40,13 +39,6 @@
     .status-conexao { display: flex; align-items: center; gap: 10px; }
     #ponto-conexao { width: 8px; height: 8px; border-radius: 50%; background: var(--green); transition: background 0.3s; }
 
-
-
-
-
-
-
-    
     /* --- AREA PRINCIPAL --- */
     .area-principal {
       grid-area: principal; padding: 60px 20px 12px;
@@ -78,9 +70,6 @@
     }
     .aviso-linha { font-size: 0.85rem; letter-spacing: 0.1em; color: #f0b429; opacity: 0.85; }
     .aviso-linha.destaque { font-weight: 700; font-size: 1rem; letter-spacing: 0.15em; opacity: 1; }
-
-    
-    
 
     /* --- TELA ESPERA (relógio grande) --- */
     #tela-espera {
@@ -204,8 +193,6 @@
     .clima-stat-label { font-size: 0.7rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.1em; }
     .clima-stat-valor { font-size: 1.3rem; color: var(--accent); font-weight: 700; }
 
-    /* --- TRÂNSITO REMOVIDO --- */
-
     /* --- FILA --- */
     .area-fila {
       grid-area: fila; background: var(--surface);
@@ -251,7 +238,7 @@
       padding: 2px 8px; border-radius: 2px; letter-spacing: 0.08em;
       margin-right: 3px; text-transform: uppercase;
     }
-       .badge-cpiii { background-color: #800080; color: white; }
+    .badge-cpiii { background-color: #800080; color: white; }
     .badge-cpii  { background-color: #AA0000; color: white; }
     .badge-cpv   { background-color: #C62828; color: white; }
     .badge-maua  { background-color: #117701; color: white; }
@@ -263,15 +250,13 @@
       grid-area: inferior; display: grid; grid-template-columns: 1fr 1fr;
       border-right: 1px solid var(--border);
     }
-    .box-qr { padding: 12px 20px; border-right: 1px solid var(--border); display: flex; flex-direction: column; align-items: center; justify-content: center; overflow: hidden; }
-    #qr-fila-tv { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; width: 100%; }
-    .qr-linha { display: flex; align-items: center; justify-content: center; gap: 22px; }
-    #qr-img-tv { display: block; width: min(28vh, 24vw); height: min(28vh, 24vw); background: #fff; padding: 6px; border-radius: 8px; image-rendering: pixelated; flex-shrink: 0; }
-    .qr-texto { text-align: left; max-width: 15vw; }
-    .qr-texto-titulo { font-size: 1.5rem; font-weight: 700; color: var(--accent); line-height: 1.1; margin-bottom: 10px; }
-    .qr-texto-passo { font-size: 1rem; color: #ccc; line-height: 1.35; margin-bottom: 6px; }
-    .qr-config-input { width: 100%; max-width: 280px; padding: 8px 10px; font-size: 1rem; background: #000; color: #fff; border: 1px solid var(--border); border-radius: 4px; }
-    .qr-config-btn { margin-top: 8px; padding: 8px 18px; font-size: 1rem; font-weight: 700; background: var(--accent); color: #000; border: 0; border-radius: 4px; cursor: pointer; }
+    .box-aviso-fob {
+      padding: 16px 20px; border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; justify-content: center; gap: 8px;
+      background: var(--surface);
+    }
+    .aviso-fob-titulo { font-size: 1.15rem; font-weight: 700; color: var(--blue); }
+    .aviso-fob-texto  { font-size: 0.95rem; color: #ccc; line-height: 1.35; }
     .box-status  { padding: 20px; background: #0d1a0f; overflow-y: auto; }
 
     /* --- SCROLLBAR --- */
@@ -307,13 +292,10 @@
 
   <!-- PRINCIPAL -->
   <div class="area-principal">
-
-    <!-- Chamada ativa -->
     <div id="painel-principal" style="display:none;">
       <div style="font-size: 2rem; color: #555; opacity: 0.5;">Aguardando Chamada...</div>
     </div>
 
-    <!-- Tela de espera: relógio grande + clima -->
     <div id="tela-espera">
       <div class="espera-data" id="espera-data">--</div>
       <div class="espera-relogio" id="espera-relogio">00:00</div>
@@ -324,18 +306,17 @@
       </div>
     </div>
 
-    <!-- Vídeo -->
-    <!-- Info (clima/trânsito) -->
     <div id="info-container">
       <div id="info-conteudo"></div>
     </div>
-
   </div>
 
   <!-- INFERIOR -->
   <div class="area-inferior-grid">
-    <div class="box-qr" id="painel-qr">
-      <div id="qr-fila-tv"></div>
+    <div class="box-aviso-fob" id="painel-fob-info">
+      <div class="label">Fila FOB — Carregamento</div>
+      <div class="aviso-fob-titulo">Acompanhe a coluna [⤒] CARGA</div>
+      <div class="aviso-fob-texto">Os veículos aparecem aqui após validação do pedido e checklist no guichê.</div>
     </div>
     <div class="box-status">
       <div class="label">Status Patio</div>
@@ -366,9 +347,6 @@
   <audio id="musica-fundo" src="/Sony Xperia.mp3" loop></audio>
 
   <script>
-
-    
-  var ultimaHoraCiclo = null;
     var modeMadrugada   = false;
     var ultimoChamadoID = null;
     var ultimaPlacaVoz  = '';
@@ -406,28 +384,18 @@
     }
 
     var API_URL = 'https://agenda-backend-production-5b72.up.railway.app/agendamentos';
-
-    // --- FILA FOB NA TV: QR CODE, LISTA E CHAVE ---
     var FILA_BASE = 'https://agenda-backend-production-5b72.up.railway.app/api/fila';
 
-    var qtdCargaAgendadaTV = -1;  // -1 = ainda não carregou
-    var qtdFilaFobTV       = -1;  // -1 = ainda não carregou, ou há um aviso na tela
-    var qrTokenTV          = null;
-    var qrFimTV            = 0;
-    var qrRenovandoTV      = false;
-    var qrEsperaAteTV      = 0;
+    var qtdCargaAgendadaTV = -1;
+    var qtdFilaFobTV       = -1;
     var filaTvIniciada     = false;
 
-    // A chave do monitor NUNCA vai embutida na página (/tv é pública): quem
-    // tiver a chave consegue gerar QR de qualquer lugar. Ela é informada uma vez
-    // por ?chave= na URL ou digitada na própria TV, e fica guardada no navegador.
     function lerChaveTV() {
       try {
         var params = new URLSearchParams(window.location.search);
         var daUrl = (params.get('chave') || '').trim();
         if (daUrl) {
-          try { localStorage.setItem('tv_fila_chave', daUrl); }
-          catch (e) { return daUrl; } // sem armazenamento: mantém a chave na URL
+          try { localStorage.setItem('tv_fila_chave', daUrl); } catch (e) {}
           params.delete('chave');
           params.delete('chave_admin');
           var busca = params.toString();
@@ -439,7 +407,9 @@
         return '';
       }
     }
-    var CHAVE_MONITOR_TV = lerChaveTV();
+
+    var CHAVE_MONITOR_TV = lerChaveTV() || '6ebc80803844443c8ce3e83e9c231d00';
+    try { localStorage.setItem('tv_fila_chave', CHAVE_MONITOR_TV); } catch (e) {}
 
     function escaparHtmlTV(valor) {
       return String(valor == null ? '' : valor).replace(/[&<>"']/g, function (caractere) {
@@ -455,7 +425,6 @@
       return xhr;
     }
 
-    // "Fila vazia" só aparece se NÃO há carga agendada e NÃO há ninguém na Fila FOB
     function atualizarVazioCargaTV() {
       var el = document.getElementById('fila-carga-vazia');
       if (!el) return;
@@ -464,136 +433,7 @@
         : '';
     }
 
-    // ── Quadrante do QR ──────────────────────────────────────
-    function mensagemQrTV(texto, cor) {
-      var el = document.getElementById('qr-fila-tv');
-      if (!el) return;
-      el.innerHTML =
-        '<div class="label">QR Code &mdash; Fila FOB</div>' +
-        '<div style="font-size:1.1rem;color:' + (cor || '#888') + ';max-width:90%;">' + escaparHtmlTV(texto) + '</div>';
-    }
-
-   function mostrarConfigChaveTV(aviso) {
-  // Coloque a sua chave completa aqui dentro das aspas:
-  var chaveTemporaria = '6ebc80803844443c8ce3e83e9c231d00';
-
-  var el = document.getElementById('qr-fila-tv');
-  if (el) {
-    el.innerHTML = '<div class="label">Salvando configuração automaticamente...</div>';
-  }
-
-  // Salva direto no armazenamento do navegador (ex: localStorage)
-  salvarChaveTV(chaveTemporaria);
-}
-
-    function salvarChaveTV(valor) {
-      valor = String(valor || '').trim();
-      if (!valor) return;
-      try { localStorage.setItem('tv_fila_chave', valor); } catch (e) {}
-      CHAVE_MONITOR_TV = valor;
-      qrTokenTV = null;
-      qrEsperaAteTV = 0;
-      mensagemQrTV('Conectando...');
-      renovarQrTV();
-      atualizarFilaFobTV();
-    }
-
-    // Chave recusada pelo servidor: esquece e pede de novo
-    function invalidarChaveTV(aviso) {
-      try { localStorage.removeItem('tv_fila_chave'); localStorage.removeItem('fila_chave'); } catch (e) {}
-      CHAVE_MONITOR_TV = '';
-      qrTokenTV = null;
-      mostrarConfigChaveTV(aviso);
-      atualizarFilaFobTV();
-    }
-
-    function desenharQrTV(url) {
-      var el = document.getElementById('qr-fila-tv');
-      if (!el) return;
-      var src = FILA_BASE + '/qr.png?chave=' + encodeURIComponent(CHAVE_MONITOR_TV) +
-                '&texto=' + encodeURIComponent(url);
-      // carrega antes de trocar, para a imagem não piscar
-      var pre = new Image();
-      pre.onload = function () {
-        var atual = document.getElementById('qr-img-tv');
-        if (!atual) {
-          el.innerHTML =
-            '<div class="label">QR Code &mdash; Fila FOB</div>' +
-            '<div class="qr-linha">' +
-              '<img id="qr-img-tv" alt="QR Code da Fila FOB">' +
-              '<div class="qr-texto">' +
-                '<div class="qr-texto-titulo">ENTRE NA FILA</div>' +
-                '<div class="qr-texto-passo">1. Aponte a câmera do celular para o QR Code</div>' +
-                '<div class="qr-texto-passo">2. Informe a placa e o primeiro nome</div>' +
-              '</div>' +
-            '</div>';
-          atual = document.getElementById('qr-img-tv');
-        }
-        atual.src = src;
-      };
-      pre.onerror = function () {
-        qrTokenTV = null;
-        qrEsperaAteTV = Date.now() + 10000;
-        mensagemQrTV('Não foi possível carregar o QR Code.');
-      };
-      pre.src = src;
-    }
-
-    function renovarQrTV() {
-      if (qrRenovandoTV) return;
-      if (!CHAVE_MONITOR_TV) { mostrarConfigChaveTV(); return; }
-      qrRenovandoTV = true;
-      var xhr = pedirXhrTV(FILA_BASE + '/qr-atual?chave=' + encodeURIComponent(CHAVE_MONITOR_TV), function (status, texto) {
-        qrRenovandoTV = false;
-        if (status === 200) {
-          try {
-            var d = JSON.parse(texto);
-            if (d && d.url && d.token) {
-              qrTokenTV = d.token;
-              qrFimTV = Date.now() + (d.restante_ms || 45000);
-              desenharQrTV(d.url);
-              return;
-            }
-          } catch (e) {}
-          qrTokenTV = null; qrEsperaAteTV = Date.now() + 10000;
-          mensagemQrTV('Não foi possível carregar o QR Code.');
-        } else if (status === 401) {
-          invalidarChaveTV('Chave inválida. Informe novamente.');
-        } else if (status === 403) {
-          qrTokenTV = null; qrEsperaAteTV = Date.now() + 30000;
-          mensagemQrTV('Fila online fechada no momento');
-        } else {
-          qrTokenTV = null; qrEsperaAteTV = Date.now() + 10000;
-          mensagemQrTV('Não foi possível acessar a fila online.');
-        }
-      });
-      xhr.onerror = function () {
-        qrRenovandoTV = false; qrTokenTV = null; qrEsperaAteTV = Date.now() + 10000;
-        mensagemQrTV('Sem conexão com a fila online.');
-      };
-      xhr.ontimeout = xhr.onerror;
-      xhr.send();
-    }
-
-    // A cada 3 s: troca o QR assim que ele foi usado (senão o próximo motorista
-    // escaneia um QR já consumido) ou quando faltam 10 s para expirar.
-    function verificarQrTV() {
-      if (!CHAVE_MONITOR_TV || qrRenovandoTV || Date.now() < qrEsperaAteTV) return;
-      if (!qrTokenTV || qrFimTV - Date.now() < 10000) { renovarQrTV(); return; }
-      var xhr = pedirXhrTV(
-        FILA_BASE + '/qr-status?chave=' + encodeURIComponent(CHAVE_MONITOR_TV) + '&t=' + encodeURIComponent(qrTokenTV),
-        function (status, texto) {
-          if (status === 401) { invalidarChaveTV('Chave inválida. Informe novamente.'); return; }
-          if (status !== 200) return;
-          try {
-            var s = JSON.parse(texto);
-            if (s.usado || s.expirado) renovarQrTV();
-          } catch (e) {}
-        });
-      xhr.send();
-    }
-
-    // ── Lista da Fila FOB (coluna CARGA) ─────────────────────
+    // Lista da Fila FOB na TV: apenas Fila 2 (liberados no guichê / carregamento / na doca)
     function atualizarFilaFobTV() {
       var alvo = document.getElementById('fila-carga-fob');
       if (!alvo) return;
@@ -607,12 +447,11 @@
       if (!CHAVE_MONITOR_TV) { aviso('Chave da fila não configurada nesta TV.'); return; }
 
       var xhr = pedirXhrTV(FILA_BASE + '/tv-lista', function (status, texto) {
-        if (status === 401) { invalidarChaveTV('Chave inválida. Informe novamente.'); return; }
         if (status !== 200) { aviso('Não foi possível carregar a Fila FOB.'); return; }
         try {
           var res = JSON.parse(texto);
           var itens = (res && res.itens ? res.itens : []).filter(function (it) {
-            return it.status === 'aguardando' || it.status === 'chamado' || it.status === 'carregando';
+            return it.status === 'fila_2' || it.status === 'chamado_carga' || it.status === 'carregando';
           });
 
           qtdFilaFobTV = itens.length;
@@ -627,6 +466,9 @@
             var it = itens[i];
             var posStr = String(it.posicao || (i + 1));
             while (posStr.length < 3) posStr = '0' + posStr;
+            var statusTag = it.status === 'carregando'
+              ? ' <span class="badge badge-carregando">CARREGANDO</span>'
+              : (it.status === 'chamado_carga' ? ' <span class="badge badge-revalidacao">CHAMADO</span>' : '');
             var extraTag = it.revalidado === true
               ? ' <span class="badge badge-finalizado">REVALIDADO</span>'
               : (it.retido_de ? ' <span class="badge badge-revalidacao">AGUARDANDO REVALIDAÇÃO</span>' : '');
@@ -641,7 +483,7 @@
                   '<span class="hora-fila-carga">' + escaparHtmlTV(it.hora || '') + '</span>' +
                 '</div>' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">' +
-                  '<span style="font-size:0.75rem;color:#ccc;">' + escaparHtmlTV(it.nome || '') + extraTag + '</span>' +
+                  '<span style="font-size:0.75rem;color:#ccc;">' + escaparHtmlTV(it.nome || '') + statusTag + extraTag + '</span>' +
                   '<span style="font-size:0.65rem;font-weight:700;color:#888;font-family:monospace;">#' + escaparHtmlTV(posStr) + '</span>' +
                 '</div>' +
               '</div>';
@@ -661,18 +503,9 @@
     function iniciarFilaTV() {
       if (filaTvIniciada) return;
       filaTvIniciada = true;
-      if (CHAVE_MONITOR_TV) renovarQrTV(); else mostrarConfigChaveTV();
       atualizarFilaFobTV();
-      setInterval(verificarQrTV, 3000);
       setInterval(atualizarFilaFobTV, 15000);
     }
-
-    // Tecla K reabre a tela de configuração da chave (TV com teclado)
-    document.addEventListener('keydown', function (e) {
-      var ativo = document.activeElement;
-      if (ativo && ativo.tagName === 'INPUT') return;
-      if (e.key === 'k' || e.key === 'K') mostrarConfigChaveTV();
-    });
 
     let sseConnection = null;
     let sseReconnectTimer = null;
@@ -688,7 +521,7 @@
       sseConnection = new EventSource('/events/public');
       sseConnection.onopen = function() {
         if (ponto) ponto.style.background = '#00e676';
-        if (sseJaConectou) atualizarTV(); // reconexão: recupera eventos perdidos
+        if (sseJaConectou) { atualizarTV(); atualizarFilaFobTV(); }
         sseJaConectou = true;
       };
       sseConnection.addEventListener('update', function(event) {
@@ -696,6 +529,9 @@
           var payload = JSON.parse(event.data);
           if (payload.type === 'agendamentos' || payload.type === 'bloqueios' || payload.type === 'usuarios' || payload.type === 'horarios') {
             atualizarTV();
+          }
+          if (payload.type === 'fila') {
+            atualizarFilaFobTV();
           }
         } catch (e) {}
       });
@@ -706,7 +542,6 @@
       };
     }
 
-    // ── INICIO ───────────────────────────────────────────────
     function iniciarPainel() {
       document.getElementById('overlay-inicio').style.display = 'none';
 
@@ -719,17 +554,15 @@
       try { musica.play(); } catch(e) {}
 
       setInterval(atualizarRelogio, 1000);
-      setInterval(atualizarDados,   3600000); // trânsito a cada 1h
+      setInterval(atualizarDados, 3600000);
       conectarSseTV();
       atualizarRelogio();
       atualizarDados();
       iniciarFilaTV();
 
-      // Só inicia vídeo se não for madrugada
-      if (!ehMadrugada()) {      
+      if (!ehMadrugada()) {
         mostrarTelaEspera();
-      } else 
-      {
+      } else {
         modeMadrugada = true;
         document.getElementById('tela-madrugada').className = 'ativo';
       }
@@ -737,26 +570,21 @@
       atualizarTV();
     }
 
-    // ── RELÓGIO ──────────────────────────────────────────────
     function atualizarRelogio() {
       var d = new Date();
-      var h = String(d.getHours()).padStart   ? 
-              (d.getHours()   < 10 ? '0' + d.getHours()   : '' + d.getHours())   : d.getHours();
+      var h = d.getHours() < 10 ? '0' + d.getHours() : '' + d.getHours();
       var m = d.getMinutes() < 10 ? '0' + d.getMinutes() : '' + d.getMinutes();
       var hm = h + ':' + m;
 
-      document.getElementById('relogio').innerHTML          = hm;
+      document.getElementById('relogio').innerHTML           = hm;
       document.getElementById('madrugada-relogio').innerHTML = hm;
-      document.getElementById('espera-relogio').innerHTML   = hm;
+      document.getElementById('espera-relogio').innerHTML    = hm;
 
-      // Data por extenso na tela de espera
-      var dias   = ['Domingo','Segunda','Terça','Quarta','Quinta','Sexta','Sábado'];
-      var meses  = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
-      var data   = dias[d.getDay()] + ', ' + d.getDate() + ' de ' + meses[d.getMonth()];
-      document.getElementById('espera-data').innerHTML = data;
+      var dias  = ['Domingo','Segunda','Terça','Quarta','Quinta','Sexta','Sábado'];
+      var meses = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
+      document.getElementById('espera-data').innerHTML = dias[d.getDay()] + ', ' + d.getDate() + ' de ' + meses[d.getMonth()];
     }
 
-    // ── DADOS CLIMA E TRÂNSITO ───────────────────────────────
     function atualizarDados() {
       var xhrW = new XMLHttpRequest();
       xhrW.open('GET', '/api/weather', true);
@@ -769,12 +597,10 @@
       };
       xhrW.send();
 
-      // Trânsito desativado — limpa dados e hora de atualização
       dadosTransito = null;
       horaUltimaAtualizacao = '';
     }
 
-    // ── TELA DE ESPERA ───────────────────────────────────────
     function atualizarTelaEspera() {
       if (!dadosClima) return;
       document.getElementById('espera-temp').innerHTML  = dadosClima.temperatura + '°';
@@ -798,16 +624,6 @@
       document.getElementById('tela-espera').className = '';
     }
 
-    // ── ATALHO DE TESTE ──────────────────────────────────────
-    document.addEventListener('keydown', function(event) {
-      if (event.key === 'n' || event.key === 'N' || event.code === 'Space') {
-      }
-    });
-
-    // ── ENCERRAR MODO OCIOSO ─────────────────────────────────
-
-    // ── PLAYLIST ─────────────────────────────────────────────
-
     function mostrarInfo() {
       var vid = document.getElementById('video-container');
       if (vid) { vid.style.display = 'none'; vid.className = ''; }
@@ -817,19 +633,13 @@
       var infoCont = document.getElementById('info-container');
       if (infoCont) { infoCont.style.display = 'flex'; infoCont.className = 'ativo'; }
 
-      // Mostrar apenas clima (trânsito removido)
       renderInfoClima();
       indiceInfo++;
-
       mostrarTelaEspera();
     }
 
-    setInterval(function() {
-      mostrarInfo();
-    }, 20000);
+    setInterval(function() { mostrarInfo(); }, 20000);
 
-
-    // ── ÍCONE DO CLIMA ───────────────────────────────────────
     function iconeClima(descricao) {
       if (!descricao) return '🌡️';
       var d = descricao.toLowerCase();
@@ -842,7 +652,6 @@
       return '🌡️';
     }
 
-    // ── RENDER CLIMA ─────────────────────────────────────────
     function renderInfoClima() {
       var el = document.getElementById('info-conteudo');
       if (!dadosClima) {
@@ -878,10 +687,6 @@
         '</div>';
     }
 
-    // ── RENDER TRÂNSITO ──────────────────────────────────────
-    // renderInfoTransito removed — transit cards no longer needed
-
-    // ── VOZ ──────────────────────────────────────────────────
     function anunciarVoz(placa, motorista) {
       if (!window.speechSynthesis || placa === ultimaPlacaVoz) return;
       ultimaPlacaVoz = placa;
@@ -893,7 +698,6 @@
       window.speechSynthesis.speak(msg);
     }
 
-    // ── PRODUTO ──────────────────────────────────────────────
     function simplificarNome(p) {
       var s = (p || '').toUpperCase();
       if (s.indexOf('CPIII')  !== -1 || s.indexOf('CP-III') !== -1 || s.indexOf('RS-SC') !== -1) return 'CPIII';
@@ -935,7 +739,6 @@
       return html;
     }
 
-    // ── POLLING ──────────────────────────────────────────────
     function atualizarTV() {
       var xhr = new XMLHttpRequest();
       xhr.open('GET', API_URL, true);
@@ -952,7 +755,6 @@
       xhr.send();
     }
 
-    // ── PROCESSAMENTO ────────────────────────────────────────
     function processarDados(dados) {
       var chamando       = null;
       var listaAgendados = [];
@@ -988,7 +790,6 @@
       }
     }
 
-    // ── RENDER PRINCIPAL ─────────────────────────────────────
     function renderPrincipal(chamando) {
       var painel = document.getElementById('painel-principal');
       if (chamando) {
@@ -1011,7 +812,6 @@
       }
     }
 
-    // ── NÚMERO DE FILA (mesma lógica do index) ───────────────
     function calcularNumeroFila(item, todos) {
       var doDia = todos.filter(function(a) {
         return a.data === item.data && a.status !== 'cancelado';
@@ -1029,7 +829,6 @@
       return n;
     }
 
-    // ── RENDER FILA DIVIDIDA ─────────────────────────────────
     function renderFilaDividida(ativos, todos) {
       var htmlDescarga = '';
       var htmlCarga    = '';
@@ -1072,7 +871,6 @@
       atualizarVazioCargaTV();
     }
 
-    // ── RENDER STATUS ────────────────────────────────────────
     function renderStatus(dados) {
       var el = document.getElementById('painel-status');
       var emOperacao = null;
@@ -1107,7 +905,6 @@
       }
       el.innerHTML = html;
     }
-
   </script>
 </body>
 </html>

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Gestão da fila</title>
+<title>Gestão da fila — FOB</title>
 <style>
   :root { --bg:#f3f5f8; --card:#fff; --tx:#16202e; --mut:#5b6879; --pri:#0a5cd6; --bd:#d6dce5; --ok:#0b7a43; --warn:#a15c00; --err:#b3261e; }
   @media (prefers-color-scheme: dark) {
@@ -16,74 +16,248 @@
   input, button, select { font:inherit; padding:8px 10px; border-radius:8px; border:1px solid var(--bd); background:var(--bg); color:var(--tx); }
   button { cursor:pointer; background:var(--card); }
   button.pri { background:var(--pri); color:#fff; border-color:var(--pri); }
+  button.ok { background:var(--ok); color:#fff; border-color:var(--ok); }
+  button.warn { background:var(--warn); color:#fff; border-color:var(--warn); }
   button:disabled { cursor:not-allowed; opacity:.5; }
   .modo { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
   .modo-info { flex-basis:100%; text-align:right; color:var(--mut); font-size:12px; }
-  main { padding:14px 16px; overflow-x:auto; }
+  main { padding:14px 16px; }
+  .barra-topo { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; margin-bottom:10px; }
+  .abas { display:flex; gap:6px; flex-wrap:wrap; }
+  .aba.ativa { background:var(--pri); color:#fff; border-color:var(--pri); font-weight:700; }
+  .card-box { background:var(--card); border:1px solid var(--bd); border-radius:10px; padding:12px; margin-bottom:12px; }
+  .form-inline { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .form-inline input { min-width:130px; }
+  .tabela-wrap { overflow-x:auto; }
   table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--bd); }
   th, td { padding:9px 10px; border-bottom:1px solid var(--bd); text-align:left; white-space:nowrap; }
   th { font-size:12px; text-transform:uppercase; color:var(--mut); }
   td.pos { font-weight:700; }
   td.placa { font-weight:700; letter-spacing:1px; }
   .st { padding:2px 8px; border-radius:99px; font-size:12px; font-weight:700; border:1px solid currentColor; }
-  .st.aguardando { color:var(--mut); } .st.chamado { color:var(--warn); } .st.carregando { color:var(--pri); }
-  .st.finalizado { color:var(--ok); } .st.ausente, .st.cancelado { color:var(--err); }
+  .st.fila_1 { color:var(--mut); }
+  .st.chamado_guiche { color:var(--warn); }
+  .st.fila_2, .st.chamado_carga, .st.carregando { color:var(--pri); }
+  .st.carregado, .st.entrega_concluida { color:var(--ok); }
+  .st.ausente, .st.cancelado { color:var(--err); }
   .tag { display:inline-block; margin:3px 3px 0 0; padding:2px 7px; border-radius:99px; font-size:11px; font-weight:700; border:1px solid currentColor; }
   .tag-retido { color:var(--mut); } .tag-ok { color:var(--ok); } .tag-warn { color:var(--warn); }
   .tag-contingencia { color:var(--pri); }
-  tr.inativo td { opacity:.55; }
+  .alerta-amarelo { background:color-mix(in srgb, var(--warn) 14%, transparent); color:var(--warn); font-weight:700; }
+  .alerta-vermelho { background:color-mix(in srgb, var(--err) 16%, transparent); color:var(--err); font-weight:800; }
+  tr.inativo td { opacity:.6; }
   td.acoes button { padding:5px 8px; font-size:13px; margin-right:4px; }
-  #info { color:var(--mut); font-size:13px; margin:0 0 10px; }
-  #erro { color:var(--err); margin:8px 0; }
+  #info { color:var(--mut); font-size:13px; margin:0; }
+  #erro { color:var(--err); margin:8px 0; font-weight:600; }
+  .hidden { display:none !important; }
 </style>
 </head>
 <body>
 <header>
-  <h1>Fila de motoristas</h1>
+  <h1>Fila de motoristas — FOB</h1>
   <label>Data <input type="date" id="data"></label>
-  <button id="btnOp">Operador: <b id="opNome">—</b></button>
-  <button id="btnChave">Chave</button>
+  <button id="btnOp" type="button">Operador: <b id="opNome">—</b></button>
   <div class="modo">
     <b id="modoLabel">Modo: —</b>
-    <button id="btnModo" disabled>Carregando modo…</button>
+    <button id="btnModo" type="button" disabled>Carregando modo…</button>
     <small id="modoInfo" class="modo-info">Carregando configuração do modo…</small>
   </div>
-  <button class="pri" id="btnPrint">Imprimir listagem oficial</button>
+  <button class="pri" id="btnPrint" type="button">Imprimir listagem oficial</button>
 </header>
+
 <main>
-  <p id="info"></p>
+  <div class="barra-topo">
+    <div class="abas">
+      <button type="button" class="aba ativa" data-aba="fila1">Fila 1 — Guichê</button>
+      <button type="button" class="aba" data-aba="fila2">Fila 2 — Carregamento</button>
+      <button type="button" class="aba" data-aba="auditoria">Auditoria e Bloqueios</button>
+      <button type="button" class="aba" data-aba="todos">Todos do dia</button>
+    </div>
+    <p id="info"></p>
+  </div>
+
   <div id="erro"></div>
-  <table>
-    <thead><tr><th>#</th><th>Registro</th><th>Placa</th><th>Nome</th><th>Status</th><th>Última ação</th><th>Ações</th></tr></thead>
-    <tbody id="corpo"></tbody>
-  </table>
+
+  <!-- Cadastro direto na Fila 2 (motorista novo/esporádico ou com restrição remota) -->
+  <form id="formNovoFila2" class="card-box form-inline">
+    <b>Novo direto na Fila 2:</b>
+    <input id="nPlaca" maxlength="8" placeholder="Placa (ABC1D23)" style="text-transform:uppercase;font-weight:700;width:130px" required>
+    <input id="nNome" maxlength="40" placeholder="Nome do motorista" required>
+    <input id="nPedido" maxlength="30" placeholder="Pedido (opcional)" style="width:140px">
+    <button type="submit" class="ok">Lançar na Fila 2</button>
+  </form>
+
+  <!-- Bloco de bloqueio remoto (visível na aba Auditoria e Bloqueios) -->
+  <div id="boxBloqueios" class="card-box hidden">
+    <form id="formBloquear" class="form-inline" style="margin-bottom:10px">
+      <b>Bloquear acesso remoto:</b>
+      <input id="bPlaca" maxlength="8" placeholder="Placa" style="text-transform:uppercase;font-weight:700;width:120px" required>
+      <input id="bHoras" type="number" min="1" max="8760" value="24" style="width:90px" title="Horas de bloqueio" required>
+      <span>h</span>
+      <input id="bMotivo" maxlength="200" placeholder="Motivo (obrigatório)" style="min-width:220px" required>
+      <button type="submit" class="warn">Aplicar bloqueio</button>
+    </form>
+    <div id="listaBloqueios" style="font-size:13px;color:var(--mut)">Carregando bloqueios ativos…</div>
+  </div>
+
+  <div class="tabela-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Hora</th>
+          <th>Placa</th>
+          <th>Motorista</th>
+          <th>Pedido</th>
+          <th>Status</th>
+          <th>Chamadas</th>
+          <th>Entrega / Tempo</th>
+          <th>Última ação</th>
+          <th>Ações</th>
+        </tr>
+      </thead>
+      <tbody id="corpo"></tbody>
+    </table>
+  </div>
 </main>
 
 <script>
 (function () {
   var $ = function (id) { return document.getElementById(id); };
-  function ler(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
-  function gravar(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+  var operador = '', podeAlterarModo = false, modoAtual = null;
+  var abaAtual = 'fila1', itensCache = [];
 
-  var chave = ler('fila_admin'), operador = ler('fila_operador'), podeAlterarModo = false, modoAtual = null;
+  function obterOperador() {
+    return fetch('/eu', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        operador = d && d.usuario ? d.usuario : '';
+        $('opNome').textContent = operador || '—';
+        return operador;
+      })
+      .catch(function () { return operador; });
+  }
 
-  function pedirChave() { var v = prompt('Chave de acesso da fila:'); if (v) { chave = v.trim(); gravar('fila_admin', chave); } }
-  function pedirOperador() { var v = prompt('Seu nome (fica registrado nas alterações):'); if (v) { operador = v.trim(); gravar('fila_operador', operador); } $('opNome').textContent = operador || '—'; }
+  function exigirOp() {
+    if (operador) return true;
+    obterOperador();
+    alert('Aguarde a identificação do usuário autenticado.');
+    return false;
+  }
 
-  $('btnChave').onclick = function () { pedirChave(); carregar(); };
-  $('btnOp').onclick = pedirOperador;
-  $('btnPrint').onclick = function () { window.open('/fila-impressao.html' + ($('data').value ? '?data=' + $('data').value : ''), '_blank'); };
+  function normPlaca(v) {
+    return String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  }
+
+  $('btnOp').onclick = function () { obterOperador(); };
+  $('btnPrint').onclick = function () {
+    window.open('/fila-impressao.html' + ($('data').value ? '?data=' + $('data').value : ''), '_blank');
+  };
   $('data').onchange = carregar;
   $('btnModo').onclick = alternarModo;
-  $('opNome').textContent = operador || '—';
 
-  var ACOES = [
-    ['chamado', 'Chamar'], ['carregando', 'Carregando'], ['finalizado', 'Finalizar'],
-    ['ausente', 'Ausente'], ['cancelado', 'Cancelar']
-  ];
+  document.querySelectorAll('.aba').forEach(function (btn) {
+    btn.onclick = function () {
+      abaAtual = btn.getAttribute('data-aba');
+      document.querySelectorAll('.aba').forEach(function (b) {
+        b.classList.toggle('ativa', b === btn);
+      });
+      $('boxBloqueios').classList.toggle('hidden', abaAtual !== 'auditoria');
+      if (abaAtual === 'auditoria') carregarBloqueios();
+      renderTabela();
+    };
+  });
+
+  $('nPlaca').addEventListener('input', function () { this.value = normPlaca(this.value); });
+  $('bPlaca').addEventListener('input', function () { this.value = normPlaca(this.value); });
+
+  $('formNovoFila2').addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (!exigirOp()) return;
+    var placa = normPlaca($('nPlaca').value);
+    var nome = $('nNome').value.trim();
+    var pedido = $('nPedido').value.trim();
+
+    fetch('/api/fila/novo-fila2', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ placa: placa, nome: nome, pedido: pedido, operador: operador })
+    })
+      .then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); })
+      .then(function (r) {
+        if (r.s !== 200 || r.j.erro) return alert(r.j.erro || 'Não foi possível lançar na Fila 2.');
+        $('nPlaca').value = '';
+        $('nNome').value = '';
+        $('nPedido').value = '';
+        carregar();
+      })
+      .catch(function () { alert('Sem conexão com o servidor.'); });
+  });
+
+  $('formBloquear').addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (!exigirOp()) return;
+    var placa = normPlaca($('bPlaca').value);
+    var horas = Number($('bHoras').value);
+    var motivo = $('bMotivo').value.trim();
+
+    fetch('/api/fila/bloquear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ placa: placa, horas: horas, motivo: motivo, operador: operador })
+    })
+      .then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); })
+      .then(function (r) {
+        if (r.s !== 200 || r.j.erro) return alert(r.j.erro || 'Não foi possível aplicar o bloqueio.');
+        $('bPlaca').value = '';
+        $('bMotivo').value = '';
+        carregarBloqueios();
+      })
+      .catch(function () { alert('Sem conexão com o servidor.'); });
+  });
+
+  function desbloquear(placa) {
+    if (!exigirOp()) return;
+    if (!confirm('Remover restrição remota da placa ' + placa + '?')) return;
+    fetch('/api/fila/bloquear/' + encodeURIComponent(placa), { method: 'DELETE' })
+      .then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); })
+      .then(function (r) {
+        if (r.s !== 200 || r.j.erro) return alert(r.j.erro || 'Não foi possível desbloquear.');
+        carregarBloqueios();
+      })
+      .catch(function () { alert('Sem conexão com o servidor.'); });
+  }
+
+  function carregarBloqueios() {
+    fetch('/api/fila/bloqueios', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (!d) return;
+        var el = $('listaBloqueios');
+        if (!d.itens || !d.itens.length) {
+          el.textContent = 'Nenhum bloqueio remoto ativo no momento.';
+          return;
+        }
+        el.innerHTML = '';
+        d.itens.forEach(function (b) {
+          var linha = document.createElement('div');
+          linha.style.marginTop = '6px';
+          linha.textContent = b.placa + ' · até ' + b.ate_txt + ' · ' + (b.motivo || '') + ' (' + (b.criado_por || '') + ') ';
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = 'Liberar';
+          btn.style.padding = '2px 8px';
+          btn.style.fontSize = '12px';
+          btn.onclick = function () { desbloquear(b.placa); };
+          linha.appendChild(btn);
+          el.appendChild(linha);
+        });
+      })
+      .catch(function () {});
+  }
 
   function alterar(id, status) {
-    if (!operador) { pedirOperador(); if (!operador) return; }
+    if (!exigirOp()) return;
     var motivo = '';
     if (status === 'ausente' || status === 'cancelado') {
       motivo = prompt('Motivo (obrigatório):');
@@ -91,11 +265,15 @@
     }
     fetch('/api/fila/' + id + '/status', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-fila-admin': chave },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status: status, motivo: motivo, operador: operador })
-    }).then(function (r) { return r.json(); }).then(function (j) {
-      if (j.erro) alert(j.erro); carregar();
-    });
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (j.erro) alert(j.erro);
+        else if (j.derrubado) alert('Motorista atingiu 3 chamadas sem comparecimento e foi marcado como ausente.');
+        carregar();
+      });
   }
 
   function alternarModo() {
@@ -103,28 +281,28 @@
       alert('O modo só pode ser alterado entre 06h e 18h.');
       return;
     }
-    if (!chave) { pedirChave(); if (!chave) return; }
-    if (!operador) { pedirOperador(); if (!operador) return; }
+    if (!exigirOp()) return;
 
     var novoModo = modoAtual === 'contingencia' ? 'normal' : 'contingencia';
     var mensagem = novoModo === 'contingencia'
-      ? 'Ao ativar a Contingência, todos os motoristas atualmente com status "aguardando" entrarão na regra de contingência. Deseja continuar?'
+      ? 'Ao ativar a Contingência, os motoristas em espera entrarão na regra de contingência. Deseja continuar?'
       : 'Deseja voltar ao Modo Normal?';
     if (!confirm(mensagem)) return;
 
     fetch('/api/fila/modo', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-fila-admin': chave },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ modo: novoModo, operador: operador })
-    }).then(function (r) {
-      return r.json().then(function (j) { return { s: r.status, j: j }; });
-    }).then(function (r) {
-      if (r.s !== 200 || r.j.erro) alert(r.j.erro || 'Não foi possível alterar o modo.');
-      window.location.reload();
-    }).catch(function () {
-      alert('Sem conexão ao alterar o modo da fila.');
-      window.location.reload();
-    });
+    })
+      .then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); })
+      .then(function (r) {
+        if (r.s !== 200 || r.j.erro) alert(r.j.erro || 'Não foi possível alterar o modo.');
+        window.location.reload();
+      })
+      .catch(function () {
+        alert('Sem conexão ao alterar o modo da fila.');
+        window.location.reload();
+      });
   }
 
   function renderModo(d) {
@@ -145,31 +323,102 @@
     return el;
   }
 
-  function celula(tr, txt, cls) { var td = document.createElement('td'); td.textContent = txt; if (cls) td.className = cls; tr.appendChild(td); return td; }
+  function celula(tr, txt, cls) {
+    var td = document.createElement('td');
+    td.textContent = txt == null ? '' : String(txt);
+    if (cls) td.className = cls;
+    tr.appendChild(td);
+    return td;
+  }
 
-  function render(d) {
-    $('info').textContent = 'Data ' + d.data + ' · ' + d.total + ' registro(s) · atualizado ' + d.emitido_em;
-    var corpo = $('corpo'); corpo.innerHTML = '';
-    d.itens.forEach(function (it) {
+  function acoesParaItem(it) {
+    var lista = [];
+    if (it.status === 'fila_1' || it.status === 'chamado_guiche') {
+      lista.push(['chamado_guiche', 'Chamar (' + (it.chamadas_guiche || 0) + '/3)']);
+      lista.push(['fila_2', 'Liberar Fila 2']);
+      lista.push(['ausente', 'Ausente']);
+      lista.push(['cancelado', 'Cancelar']);
+    } else if (it.status === 'fila_2') {
+      lista.push(['chamado_carga', 'Chamar Doca']);
+      lista.push(['carregando', 'Carregando']);
+      lista.push(['carregado', 'Carregado']);
+      lista.push(['cancelado', 'Cancelar']);
+    } else if (it.status === 'chamado_carga') {
+      lista.push(['carregando', 'Carregando']);
+      lista.push(['carregado', 'Carregado']);
+      lista.push(['fila_2', 'Voltar Fila 2']);
+      lista.push(['cancelado', 'Cancelar']);
+    } else if (it.status === 'carregando') {
+      lista.push(['carregado', 'Carregado']);
+      lista.push(['cancelado', 'Cancelar']);
+    }
+    return lista;
+  }
+
+  function itensFiltrados() {
+    if (abaAtual === 'fila1') {
+      return itensCache.filter(function (i) { return i.status === 'fila_1' || i.status === 'chamado_guiche'; });
+    }
+    if (abaAtual === 'fila2') {
+      return itensCache.filter(function (i) {
+        return i.status === 'fila_2' || i.status === 'chamado_carga' || i.status === 'carregando';
+      });
+    }
+    if (abaAtual === 'auditoria') {
+      return itensCache.filter(function (i) { return i.alerta_tempo === 'vermelho' || i.alerta_tempo === 'amarelo'; });
+    }
+    return itensCache;
+  }
+
+  function renderTabela() {
+    var lista = itensFiltrados();
+    var corpo = $('corpo');
+    corpo.innerHTML = '';
+
+    lista.forEach(function (it, idx) {
       var tr = document.createElement('tr');
-      if (it.status === 'cancelado' || it.status === 'ausente' || it.status === 'finalizado') tr.className = 'inativo';
-      celula(tr, it.posicao, 'pos');
+      var inativo = ['cancelado', 'ausente', 'entrega_concluida', 'carregado'].indexOf(it.status) !== -1;
+      if (inativo) tr.className = 'inativo';
+
+      celula(tr, idx + 1, 'pos');
       celula(tr, it.hora);
       celula(tr, it.placa, 'placa');
       celula(tr, it.nome);
-      var tdS = document.createElement('td'), sp = document.createElement('span');
-      sp.className = 'st ' + it.status; sp.textContent = it.status; tdS.appendChild(sp); tr.appendChild(tdS);
+      celula(tr, it.pedido || '—');
+
+      var tdS = document.createElement('td');
+      var sp = document.createElement('span');
+      sp.className = 'st ' + it.status;
+      sp.textContent = it.status;
+      tdS.appendChild(sp);
       if (it.retido_de) {
         tdS.appendChild(tag('Retido', 'tag-retido'));
         tdS.appendChild(tag(it.revalidado === true ? 'Revalidado' : 'Aguardando revalidação',
           it.revalidado === true ? 'tag-ok' : 'tag-warn'));
       }
       if (it.em_contingencia === true) tdS.appendChild(tag('Contingência', 'tag-contingencia'));
-      celula(tr, it.alterado_hora ? it.alterado_hora + ' · ' + it.status_alterado_por + (it.motivo ? ' · ' + it.motivo : '') : '');
-      var tdA = document.createElement('td'); tdA.className = 'acoes';
-      ACOES.forEach(function (a) {
-        if (a[0] === it.status) return;
-        var b = document.createElement('button'); b.textContent = a[1];
+      tr.appendChild(tdS);
+
+      celula(tr, (it.chamadas_guiche || 0) + '/3');
+
+      var tempoTxt = it.duracao_minutos != null
+        ? it.duracao_minutos + ' min' + (it.entrega_hora ? ' (' + it.entrega_hora + ')' : '')
+        : (it.carregado_hora ? 'Carregado ' + it.carregado_hora : '—');
+      var clsTempo = it.alerta_tempo === 'vermelho'
+        ? 'alerta-vermelho'
+        : (it.alerta_tempo === 'amarelo' ? 'alerta-amarelo' : '');
+      celula(tr, tempoTxt, clsTempo);
+
+      celula(tr, it.alterado_hora
+        ? it.alterado_hora + ' · ' + (it.status_alterado_por || '') + (it.motivo ? ' · ' + it.motivo : '')
+        : '');
+
+      var tdA = document.createElement('td');
+      tdA.className = 'acoes';
+      acoesParaItem(it).forEach(function (a) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = a[1];
         b.onclick = function () { alterar(it.id, a[0]); };
         tdA.appendChild(b);
       });
@@ -178,19 +427,27 @@
     });
   }
 
+  function render(d) {
+    itensCache = d.itens || [];
+    $('info').textContent = 'Data ' + d.data + ' · ' + d.total + ' registro(s) · atualizado ' + d.emitido_em;
+    renderTabela();
+  }
+
   function carregar() {
-    if (!chave) pedirChave();
-    var headers = { 'x-fila-admin': chave };
     var q = $('data').value ? '?data=' + $('data').value : '';
-    fetch('/api/fila/lista' + q, { headers: headers, cache: 'no-store' })
+    fetch('/api/fila/lista' + q, { cache: 'no-store' })
       .then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); })
       .then(function (r) {
-        if (r.s === 401) { $('erro').textContent = 'Chave inválida. Clique em "Chave".'; return; }
-        $('erro').textContent = ''; render(r.j);
+        if (r.s === 401) {
+          $('erro').textContent = 'Sessão inválida. Recarregue a página e autentique novamente.';
+          return;
+        }
+        $('erro').textContent = '';
+        render(r.j);
       })
       .catch(function () { $('erro').textContent = 'Sem conexão com o servidor.'; });
 
-    fetch('/api/fila/modo', { headers: headers, cache: 'no-store' })
+    fetch('/api/fila/modo', { cache: 'no-store' })
       .then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); })
       .then(function (r) {
         if (r.s !== 200) {
@@ -198,7 +455,7 @@
           $('btnModo').disabled = true;
           $('modoLabel').textContent = 'Modo: indisponível';
           $('modoInfo').textContent = r.j.erro || 'Não foi possível consultar o modo da fila.';
-          if (r.s === 401) $('erro').textContent = 'Chave inválida. Clique em "Chave".';
+          if (r.s === 401) $('erro').textContent = 'Sessão inválida. Recarregue a página e autentique novamente.';
           return;
         }
         renderModo(r.j);
@@ -211,6 +468,7 @@
       });
   }
 
+  obterOperador();
   carregar();
   setInterval(carregar, 15000);
 })();

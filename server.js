@@ -127,7 +127,7 @@ async function verificarAcesso(user, pass, nivelMinimo) {
 vagoesRotas(app, pool, verificarAcesso);
 
 // Fila online de motoristas (QR dinâmico) — rotas em /api/fila/*
-require('./fila-routes')(app, pool);
+require('./fila-routes')(app, pool, verificarAcesso);
 
 function auth(nivelMinimo, realm) {
   return basicAuth({
@@ -194,6 +194,11 @@ app.use((req, res, next) => {
 
   if (req.path === '/portaria' || req.path === '/portaria.html') {
     return auth(2, 'Portaria CD Itaborai')(req, res, next);
+  }
+
+  if (req.path === '/fila-gestao' || req.path === '/fila-gestao.html' ||
+      req.path === '/fila-impressao' || req.path === '/fila-impressao.html') {
+    return auth(2, 'Gestao da Fila CD Itaborai')(req, res, next);
   }
 
   if (req.path === '/relatorio' || req.path === '/relatorio.html') {

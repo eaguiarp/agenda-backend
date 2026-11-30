@@ -38,9 +38,8 @@
 
 <script>
 (function () {
-  var chave = ''; try { chave = localStorage.getItem('fila_admin') || ''; } catch (e) {}
   var q = new URLSearchParams(location.search).get('data');
-  fetch('/api/fila/lista' + (q ? '?data=' + encodeURIComponent(q) : ''), { headers: { 'x-fila-admin': chave }, cache: 'no-store' })
+  fetch('/api/fila/lista' + (q ? '?data=' + encodeURIComponent(q) : ''), { cache: 'no-store' })
     .then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); })
     .then(function (r) {
       if (r.s !== 200) { document.getElementById('erro').textContent = r.j.erro || 'Erro ao carregar. Abra pela tela de gestão.'; return; }
