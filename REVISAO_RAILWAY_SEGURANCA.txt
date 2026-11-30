@@ -1,0 +1,139 @@
+REVISAO ESTATICA - AGENDA CD PWA
+Foco: seguranca, anomalias, custos Railway e arquivos de backup
+
+ESCOPO E LIMITACOES
+- Revisao estatica do codigo e dos arquivos rastreados neste repositorio.
+- Nenhum codigo ou backup foi alterado/excluido durante a revisao; este relatorio e o unico arquivo criado.
+- Nao foram feitas requisicoes ao sistema em producao, testes de intrusao, npm audit ou consultas ao painel Railway.
+- Sem metricas de CPU/RAM, trafego, replicas, volume do banco, fatura ou configuracao de deploy, nao e possivel calcular economia em reais.
+- As recomendacoes de custo abaixo sao inferencias a partir dos fluxos e intervalos encontrados.
+
+RESUMO EXECUTIVO
+1. Agir imediatamente: credenciais de fila e chave TomTom estao expostas no cliente/API; rotacionar e retirar os valores do codigo publico.
+2. Corrigir as rotas publicas de agendamentos/bloqueios e o risco de XSS armazenado antes de confiar nelas em producao.
+3. Unificar a autenticacao/senha do modulo Vagoes (Arara): existe segredo JWT padrao e gravacao/comparacao de senhas em texto puro.
+4. Reduzir chamadas recorrentes que consultam tabelas completas; medir o efeito no painel Railway antes de alterar escala/replicas.
+5. Arquivar fora de public/ e depois remover do deploy os backups rastreados que nao sao usados. O diretorio raiz BKPs/ ja esta ignorado pelo Git.
+
+ACHADOS DE SEGURANCA - PRIORIDADE IMEDIATA
+
+[CRITICA] Segredo da fila embutido em paginas publicas
+Evidencia: public/portaria.html (filaAdminKey) e public/tv.html (CHAVE_MONITOR_TV); fila-routes.js aceita esses valores nos cabecalhos de administracao/monitor.
+Impacto: qualquer pessoa que baixe o JavaScript pode recuperar as chaves; a chave de admin permite alterar estados da fila. A chave de monitor pode acessar dados de monitoramento.
+Acao: rotacionar imediatamente FILA_ADMIN_KEY e FILA_MONITOR_KEY no Railway; remover valores fixos do cliente. Manter autenticacao por usuario/perfil nas operacoes administrativas e um mecanismo de acesso limitado para a TV. Tratar os valores antigos como comprometidos.
+
+[CRITICA] Chave TomTom entregue por endpoint sem autenticacao
+Evidencia: server.js, GET /api/config retorna TOMTOM_KEY.
+Impacto: terceiros podem reutilizar uma chave paga, consumir cota e gerar custo, alem de permitir uso indevido da conta vinculada.
+Acao: rotacionar a chave; nao retornar segredo de servidor ao navegador. Se o mapa exigir chave client-side, usar chave publica restrita por origem/referrer e cota; preferir proxy server-side quando compativel.
+
+[ALTA] Agendamentos e bloqueios permitem leitura e alteracao sem autenticacao
+Evidencia: server.js, GET/POST/PUT/DELETE /agendamentos e GET/POST/DELETE /bloqueios nao passam pelo middleware auth.
+Impacto: leitura inclui placas, nomes, notas fiscais, transportadoras e dados operacionais; qualquer cliente pode inserir, alterar ou apagar registros e bloqueios.
+Acao: aplicar autorizacao por operacao e perfil. Antes de fechar GET, substituir as consultas publicas de motorista/TV por endpoints com dados minimos, filtragem estrita e/ou token de acesso. Validar formato, tamanho e valores permitidos no servidor. Nao basta restringir CORS.
+
+[ALTA] Possivel XSS armazenado nos paineis
+Evidencia: dados recebidos de /agendamentos sao inseridos com innerHTML em public/script.js (placa, motorista, produto, alterado_por e outros campos); public/tv.html tambem constroi HTML com campos de agendamento. As rotas de escrita aceitam esses campos publicamente.
+Impacto: um valor malicioso persistido pode executar JavaScript no navegador de quem abre o painel, expondo sessao/dados ou acionando operacoes com as permissoes da vitima.
+Acao: renderizar texto nao confiavel com textContent/DOM nodes; onde HTML dinamico for indispensavel, escapar todos os campos e validar no servidor. Remover interpolacoes em atributos onclick e usar listeners. Corrigir a escrita publica em conjunto, pois escapar apenas a placa nao cobre os demais campos.
+
+[ALTA] Autenticacao de Arara permite JWT previsivel e senhas em texto puro
+Evidencia: vagoes_rotas.js define um JWT_SECRET padrao conhecido; login consulta senha em texto puro; criacao/alteracao de usuarios grava senha sem hash. O servidor principal usa scrypt e migra senhas legadas, mas o login Arara nao reconhece o formato scrypt.
+Impacto: se JWT_SECRET nao estiver configurado, tokens podem ser forjados; senhas expostas no banco podem ser reutilizadas. A migracao do login principal pode tambem fazer usuarios deixarem de conseguir entrar no Arara.
+Acao: definir segredo aleatorio forte no Railway e falhar a inicializacao se ausente; armazenar/verificar hash usando o mesmo mecanismo do servidor principal; migrar/resetar senhas legadas de forma controlada e invalidar tokens antigos. Nao reutilizar segredo JWT como senha/chave de API.
+
+[ALTA] Consultas publicas da fila revelam status por placa
+Evidencia: fila-routes.js expoe GET /api/fila/meu-status?placa= e GET /api/fila/eventos sem autenticacao; os eventos incluem placa e o status e consultavel com uma placa conhecida.
+Impacto: exposicao de dados operacionais e possibilidade de enumeracao de placas. A chave de admin embutida no cliente agrava o risco de alteracao.
+Acao: minimizar os dados retornados, limitar taxa e tentativas, evitar placa como unico fator de acesso e usar token opaco associado ao dispositivo/registro. Manter SSE sem dados identificaveis quando a tela nao precisar deles.
+
+[ALTA] Endpoint de apresentacao permite disparo publico de mensagens
+Evidencia: server.js, POST /apresentacao/disparar nao exige autenticacao e transmite titulo/sub/icone a todos os clientes; /apresentacao/conectados tambem e publico.
+Impacto: spam ou conteudo inesperado nas telas conectadas. Escapar os campos no cliente receptor.
+Acao: exigir autenticacao/perfil no disparo, validar tamanho e tipos, aplicar rate limit e restringir leitura de conectados se nao for publica.
+
+ACHADOS IMPORTANTES E ANOMALIAS
+
+[MEDIA] TLS do PostgreSQL sem validacao do certificado
+Evidencia: server.js configura ssl.rejectUnauthorized = false.
+Impacto: a conexao e criptografada, mas nao valida a identidade do servidor; em redes comprometidas aumenta risco de interceptacao.
+Acao: confirmar a configuracao TLS suportada pela URL do banco Railway e habilitar validacao do certificado/CA correspondente.
+
+[MEDIA] Transacao de composicao pode nao ser atomica
+Evidencia: vagoes_rotas.js inicia BEGIN, executa varias operacoes e faz COMMIT/ROLLBACK usando db.query no pool, sem reservar um unico client.
+Impacto: sob concorrencia, comandos podem usar conexoes diferentes; parte dos inserts/logs pode persistir mesmo quando a operacao falha.
+Acao: adquirir um client do pool e executar BEGIN, todos os comandos, COMMIT/ROLLBACK e release nesse mesmo client.
+
+[MEDIA] SSE e rate limit mantidos apenas em memoria
+Evidencia: fila-routes.js e vagoes_rotas.js mantem clientes/contadores em estruturas locais; o servidor principal tambem mantem clientes SSE localmente.
+Impacto: com mais de uma replica, uma mudanca pode nao notificar clientes conectados a outra replica e limites de tentativa divergem. Reinicios limpam os contadores.
+Acao: enquanto houver uma unica instancia, documentar essa dependencia. Ao escalar, usar pub/sub compartilhado (ou mecanismo equivalente) para eventos e rate limit distribuido.
+
+[MEDIA] CORS global aberto
+Evidencia: server.js usa cors() sem lista de origens.
+Impacto: permite que sites de terceiros leiam respostas publicas no navegador; nao substitui autenticacao e amplia o impacto das rotas que ja estao abertas.
+Acao: definir origens necessarias por ambiente, apos identificar clientes legitimos. CORS nao protege contra chamadas diretas feitas fora do navegador.
+
+[BAIXA/MEDIA] Dados e autorizacao inconsistentes no modulo Arara
+Evidencia: public/arara/script_api.js guarda o token no localStorage; usuarios tambem podem usar Basic Auth no fluxo principal.
+Impacto: XSS no mesmo dominio pode ler tokens/credenciais; logout nao invalida um JWT ja emitido.
+Acao: preferir cookie Secure/HttpOnly/SameSite quando a arquitetura permitir; manter tokens curtos, rotacionar segredo e controlar revogacao/perfil.
+
+[POSITIVO] Protecoes existentes a preservar
+- Operacoes administrativas da fila aceitam autenticacao por perfil; a comparacao de chave usa comparacao em tempo constante e falha se a chave estiver vazia.
+- As consultas SQL da maior parte dos endpoints usam parametros; preservar esse padrao.
+- O servidor principal usa scrypt para senhas novas e migra credenciais legadas ao autenticar.
+- Upload de imagem tem limite de tamanho e filtro de tipo; revisar validacao real do conteudo se o fluxo crescer.
+
+CUSTO RAILWAY - O QUE PRIORIZAR
+
+1. public/mobile.html: POLL_MS = 5000; cada cliente chama GET /agendamentos?todos=1, que le a tabela inteira. Sao 12 consultas por minuto por cliente ativo, sem contar atualizacoes manuais. E o candidato mais claro para substituir por SSE/consulta incremental; nao carregar todos os historicos em cada ciclo.
+2. public/arara/script_api.js: carregarTudo() roda a cada 30 segundos e dispara tres consultas em paralelo (ativos, composicoes, configuracao): cerca de 6 chamadas por minuto por rota/cliente, alem da carga inicial.
+3. public/motorista/consulta.html: consulta /agendamentos a cada 10 segundos enquanto a tela esta aberta (6 por minuto por cliente), ainda que a busca do usuario seja por uma placa.
+4. public/apresentacao-controle.html: consulta espectadores a cada 3 segundos (20 por minuto por painel). Considerar SSE ou intervalo maior.
+5. public/fila-monitor.html: consulta status a cada 2 segundos (30 por minuto) e usa rotas QR que nao foram encontradas em fila-routes.js atual. Confirmar se essa tela ainda e usada; se nao, arquivar/remover do deploy. Se for usada, corrigir os endpoints e trocar polling por evento.
+6. TV: atualiza agendamentos por eventos SSE, consulta dados externos de clima a cada hora e mantem relogio/animacao local. Nao foi encontrado o polling de 15 segundos mencionado anteriormente nessa versao; preservar o SSE e evitar reintroduzir consultas frequentes.
+7. DB/conexoes: o Pool usa o limite padrao do pg (ate 10 conexoes por instancia). Cada replica pode multiplicar conexoes. Conferir limite real do banco antes de aumentar replicas.
+
+Plano de economia recomendado:
+- Primeiro corrigir mobile.html para nao buscar todos os registros a cada 5 segundos; manter apenas janela necessaria, paginação ou endpoint incremental.
+- Medir chamadas/minuto por rota, tempo de SQL, CPU/RAM, egress e conexoes no Railway antes/depois de cada ajuste.
+- Avaliar volume e indices da tabela agendamentos; arquivar historico somente apos politica de retencao aprovada e backup verificado.
+- Evitar adicionar replicas sem confirmar gargalo; replicas aumentam conexoes e nao compartilham os SSE em memoria.
+- package.json declara nodemailer e qrcode; nao foram encontrados imports desses pacotes no codigo ativo (qrcode aparece em fila-routes - BKP.js). Confirmar que nao ha uso por scripts externos e remover dependencias nao usadas para reduzir instalacao/superficie de atualizacao. O ganho de custo recorrente tende a ser pequeno.
+- Nao ha dados para recomendar plano Railway, escala ou tamanho do PostgreSQL. Conferir Usage/Billing, metricas e volume do banco no painel; os videos locais abaixo nao sao economia de deploy Git se permanecerem ignorados.
+
+BACKUPS E ARQUIVOS CANDIDATOS
+
+[CANDIDATOS A ARQUIVAR E REMOVER DO DEPLOY, APOS CONFIRMAR USO]
+- public/arara/bkp/ (10 arquivos rastreados, aproximadamente 297 KB): esta dentro de public/ e e servido por express.static. As copias antigas podem ser acessiveis por URL sem autenticacao. Arquivar fora de public e remover do deploy se nao houver necessidade de consulta.
+- public/fila - Copia.html
+- public/index.bkp.html
+- public/portaria - Copia.html
+- public/relatorio - Copia (2).html
+- public/script.bkp.js
+- public/tv - bkp antes do fob.html
+- fila-routes - BKP.js
+- server.2611.js
+- server.bkp.js
+- server.bkp (2).js
+Os arquivos acima estao rastreados pelo Git. Nao foram encontradas referencias de carregamento nos caminhos ativos consultados; confirmar com a equipe e manter uma copia arquivada antes de excluir. Arquivos sob public/ ficam expostos como arquivos estaticos; backups podem conter codigo obsoleto ou credenciais antigas.
+
+[NAO PARECEM SER CUSTO DO DEPLOY VIA GIT]
+- BKPs/ na raiz: ignorado por .gitignore e nenhum arquivo rastreado; contem 6 arquivos, cerca de 62,3 MB, incluindo videos. Um deploy que envia apenas o checkout Git nao os inclui. Podem ser removidos da maquina somente depois de confirmar que ha copia externa e que nao sao usados localmente.
+- public/BKPs/: 9 arquivos, cerca de 727 KB, nenhum arquivo rastreado. Em deploy baseado em checkout Git tambem nao entram; confirmar o metodo de deploy e o estado local antes de limpar.
+- Nao foi encontrado Dockerfile, railway.toml ou nixpacks.toml rastreado nesta revisao. Se o Railway estiver configurado para enviar um diretorio local por outro mecanismo, verificar o contexto de build real.
+
+CHECKLIST DE ACAO
+1. Rotacionar TOMTOM_KEY, FILA_ADMIN_KEY e FILA_MONITOR_KEY; remover segredos do JavaScript publico e do endpoint /api/config.
+2. Restringir escrita/leitura de agendamentos e bloqueios com autorizacao; desenhar endpoints publicos de motorista com escopo minimo.
+3. Corrigir renderizacao HTML de dados nao confiaveis em todos os paineis.
+4. Eliminar fallback JWT e unificar hashing de senhas no modulo Arara; revisar usuarios legados.
+5. Corrigir transacao do modulo Vagoes para usar uma conexao dedicada.
+6. Proteger apresentacao/disparar e limitar tentativas/consultas publicas.
+7. Confirmar TLS do PostgreSQL e lista de origens CORS.
+8. Medir chamadas e SQL no Railway; priorizar mobile.html e depois os outros pollings ativos.
+9. Arquivar backups rastreados fora de public; remover do deploy somente apos validacao de uso e de segredo.
+10. Depois da correcao, revisar logs, rotacionar credenciais novamente se necessario e validar o fluxo com contas de menor privilegio.
+
+Este documento e uma revisao estatica, nao substitui teste autorizado em ambiente de homologacao nem verificacao de configuracao/metricas no Railway.

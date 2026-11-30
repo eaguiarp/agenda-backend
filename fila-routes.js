@@ -92,6 +92,20 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     }
   }
 
+  function broadcastChamadaGuiche(chamada) {
+    const message = `event: guiche-call\ndata: ${JSON.stringify(chamada)}\n\n`;
+    for (const client of Array.from(filaSseClients)) {
+      if (client.placa && client.placa !== chamada.placa) continue;
+      try {
+        client.res.write(message);
+      } catch (e) {
+        clearInterval(client.heartbeat);
+        filaSseClients.delete(client);
+        client.res.end();
+      }
+    }
+  }
+
   router.use(express.json({ limit: '10kb' }));
   router.use((req, res, next) => {
     res.set('Cache-Control', 'no-store');
@@ -517,10 +531,31 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
 
   // ---------- MOTORISTA (PWA) ----------
 
-  router.get('/eventos', (req, res) => {
+  router.get('/eventos', async (req, res) => {
     const placa = req.query.placa ? normPlaca(req.query.placa) : null;
     if (req.query.placa && !placa) {
       return res.status(400).json({ erro: 'Placa inválida.' });
+    }
+
+    let chamadaRecente = null;
+    if (!placa) {
+      try {
+        await assegurarBanco();
+        const resultado = await pool.query(
+          `SELECT id, placa, nome, chamadas_guiche,
+                  status_alterado_por AS operador,
+                  (EXTRACT(EPOCH FROM status_alterado_em) * 1000)::bigint AS ts
+             FROM fila_motoristas
+            WHERE status = 'chamado_guiche'
+              AND status_alterado_em >= now() - interval '15 seconds'
+            ORDER BY status_alterado_em DESC, id DESC
+            LIMIT 1`
+        );
+        chamadaRecente = resultado.rows[0] || null;
+      } catch (e) {
+        responderErro(res, e, 'fila eventos');
+        return;
+      }
     }
 
     res.setHeader('Content-Type', 'text/event-stream');
@@ -540,6 +575,13 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       }
     }, 15000);
     filaSseClients.add(client);
+
+    if (chamadaRecente) {
+      res.write(`event: guiche-call\ndata: ${JSON.stringify({
+        ...chamadaRecente,
+        replay: true
+      })}\n\n`);
+    }
 
     req.on('close', () => {
       clearInterval(client.heartbeat);
@@ -960,7 +1002,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       await assegurarBanco();
       await client.query('BEGIN');
       const atual = await client.query(
-        `SELECT placa, status, chamadas_guiche FROM fila_motoristas WHERE id = $1 FOR UPDATE`,
+        `SELECT placa, nome, status, chamadas_guiche FROM fila_motoristas WHERE id = $1 FOR UPDATE`,
         [id]
       );
       if (!atual.rowCount) {
@@ -1007,7 +1049,20 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       );
       await client.query('COMMIT');
       const placaAtual = atual.rows[0].placa || null;
-      if (placaAtual) broadcastFilaUpdate('status', placaAtual);
+      if (placaAtual) {
+        broadcastFilaUpdate('status', placaAtual);
+        if (status === 'chamado_guiche' && novo === 'chamado_guiche') {
+          broadcastChamadaGuiche({
+            id,
+            placa: normPlaca(placaAtual),
+            nome: atual.rows[0].nome || '',
+            chamadas_guiche: chamadas,
+            operador: op,
+            ts: Date.now(),
+            replay: false
+          });
+        }
+      }
       res.json({ ok: true, status: novo, chamadas_guiche: chamadas, derrubado });
     } catch (e) {
       await client.query('ROLLBACK').catch(() => {});

@@ -259,6 +259,30 @@
     .aviso-fob-texto  { font-size: 0.95rem; color: #ccc; line-height: 1.35; }
     .box-status  { padding: 20px; background: #0d1a0f; overflow-y: auto; }
 
+    #aviso-chamada-guiche {
+      position: fixed; inset: 0; z-index: 9000;
+      display: none; align-items: center; justify-content: center;
+      padding: 24px; background: rgba(0, 0, 0, 0.92); text-align: center;
+    }
+    #aviso-chamada-guiche.ativo { display: flex; }
+    .chamada-guiche-card {
+      width: min(900px, 100%); padding: 36px;
+      border: 3px solid #f0b429; border-radius: 16px;
+      background: #18130a; box-shadow: 0 0 60px rgba(240, 180, 41, 0.25);
+    }
+    .chamada-guiche-titulo {
+      color: #f0b429; font-size: clamp(1.5rem, 4vw, 3rem);
+      font-weight: 700; letter-spacing: 0.12em;
+    }
+    .chamada-guiche-nome { margin-top: 16px; color: #ddd; font-size: clamp(1.3rem, 3vw, 2rem); }
+    .chamada-guiche-placa {
+      margin: 8px 0; color: #fff; font-family: 'Roboto Condensed', sans-serif;
+      font-size: clamp(3.5rem, 10vw, 7rem); font-weight: 700; letter-spacing: 0.12em;
+    }
+    .chamada-guiche-instrucao { color: #fff; font-size: clamp(1.4rem, 3vw, 2.2rem); font-weight: 700; }
+    .chamada-guiche-detalhe { margin-top: 14px; color: #f0b429; font-size: 1.2rem; }
+    .chamada-guiche-operador { margin-top: 8px; color: #999; font-size: 1rem; }
+
     /* --- SCROLLBAR --- */
     ::-webkit-scrollbar { width: 3px; }
     ::-webkit-scrollbar-track { background: transparent; }
@@ -272,6 +296,17 @@
     <div style="border: 2px solid #f0b429; padding: 40px; border-radius: 10px;">
       <h1 style="color: #f0b429; margin-bottom: 20px; font-family: 'Source Sans 3', sans-serif;">PAINEL LOGÍSTICO</h1>
       <p style="color: white; font-size: 1.2rem;">Toque para ativar o audio e iniciar</p>
+    </div>
+  </div>
+
+  <div id="aviso-chamada-guiche" role="alert" aria-live="assertive">
+    <div class="chamada-guiche-card">
+      <div class="chamada-guiche-titulo">ATENÇÃO, MOTORISTA</div>
+      <div id="chamada-guiche-nome" class="chamada-guiche-nome"></div>
+      <div id="chamada-guiche-placa" class="chamada-guiche-placa"></div>
+      <div class="chamada-guiche-instrucao">COMPAREÇA À EXPEDIÇÃO</div>
+      <div id="chamada-guiche-detalhe" class="chamada-guiche-detalhe"></div>
+      <div id="chamada-guiche-operador" class="chamada-guiche-operador"></div>
     </div>
   </div>
 
@@ -350,6 +385,8 @@
     var modeMadrugada   = false;
     var ultimoChamadoID = null;
     var ultimaPlacaVoz  = '';
+    var ultimaChamadaGuicheId = '';
+    var chamadaGuicheTimer = null;
     var indiceInfo = 0;
     var dadosClima = null;
     var dadosTransito = null;
@@ -389,6 +426,44 @@
     var qtdCargaAgendadaTV = -1;
     var qtdFilaFobTV       = -1;
     var filaTvIniciada     = false;
+
+    function mostrarChamadaGuiche(chamada) {
+      var id = Number(chamada.id);
+      var chamadas = Number(chamada.chamadas_guiche);
+      var placa = String(chamada.placa || '').trim();
+      if (!Number.isInteger(id) || !placa || chamadas < 1 || chamadas > 3) return;
+
+      var chave = id + ':' + chamadas;
+      if (chave === ultimaChamadaGuicheId) return;
+      ultimaChamadaGuicheId = chave;
+
+      var ts = Number(chamada.ts) || Date.now();
+      var duracao = Math.max(0, 15000 - (Date.now() - ts));
+      if (!duracao) return;
+
+      document.getElementById('chamada-guiche-nome').textContent = String(chamada.nome || 'Motorista');
+      document.getElementById('chamada-guiche-placa').textContent = placa;
+      document.getElementById('chamada-guiche-detalhe').textContent =
+        'Chamada ' + chamadas + ' de 3';
+      document.getElementById('chamada-guiche-operador').textContent =
+        'Operador: ' + String(chamada.operador || 'Expedição');
+      document.getElementById('aviso-chamada-guiche').classList.add('ativo');
+
+      if (chamadaGuicheTimer) clearTimeout(chamadaGuicheTimer);
+      chamadaGuicheTimer = setTimeout(function () {
+        document.getElementById('aviso-chamada-guiche').classList.remove('ativo');
+      }, duracao);
+
+      if (!chamada.replay && window.speechSynthesis) {
+        var nome = String(chamada.nome || '');
+        var texto = 'Atenção, motorista ' + nome + ', placa ' + placa.split('').join(' ') +
+          '. Compareça à expedição. Chamada ' + chamadas + ' de três.';
+        var mensagem = new SpeechSynthesisUtterance(texto);
+        mensagem.lang = 'pt-BR';
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(mensagem);
+      }
+    }
 
     function lerChaveTV() {
       try {
@@ -518,6 +593,13 @@
       filaSseConnection.onopen = atualizarFilaFobTV;
       filaSseConnection.addEventListener('fila-update', function () {
         atualizarFilaFobTV();
+      });
+      filaSseConnection.addEventListener('guiche-call', function (event) {
+        try {
+          mostrarChamadaGuiche(JSON.parse(event.data));
+        } catch (e) {
+          console.error('Evento de chamada do guichê inválido:', e);
+        }
       });
       filaSseConnection.onerror = function () {
         if (filaSseConnection) filaSseConnection.close();
