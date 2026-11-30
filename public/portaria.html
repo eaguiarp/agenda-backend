@@ -1692,15 +1692,55 @@ const formChaveHtml = filaInfo.semChave
 
       const botao = document.getElementById("btn-registrar-cif-fob");
       botao.disabled = true;
-      botao.textContent = "Registrando…";
+      botao.textContent = "Salvando…";
       try {
-        const res = await fetch(API_URL, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        });
+        let res;
+        let atualizandoFob = false;
+
+        if (tipo === "FOB") {
+          const agendamentos = await obterAgendamentos();
+          if (!Array.isArray(agendamentos)) {
+            mostrarMensagem("Não foi possível verificar cadastros FOB existentes.", "erro");
+            return;
+          }
+          const placaNormalizada = placa.replace(/[^A-Z0-9]/g, "");
+          const existente = agendamentos
+            .filter(item =>
+              String(item.tipo_operacao || "").toUpperCase() === "FOB" &&
+              String(item.placa || "").toUpperCase().replace(/[^A-Z0-9]/g, "") === placaNormalizada &&
+              !["cancelado", "finalizado"].includes(String(item.status || "").toLowerCase())
+            )
+            .sort((a, b) => Number(b.id) - Number(a.id))[0];
+
+          if (existente) {
+            const camposAtualizar = {
+              placa,
+              motorista: payload.motorista,
+              produto: payload.produto,
+              tipo_operacao: payload.tipo_operacao,
+              transportadora: payload.transportadora,
+              nota_fiscal: payload.nota_fiscal,
+              quantidade: payload.quantidade
+            };
+            res = await fetch(`${API_URL}/${existente.id}`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(camposAtualizar)
+            });
+            atualizandoFob = true;
+          }
+        }
+
+        if (!res) {
+          res = await fetch(API_URL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
+        }
+
         if (res.ok) {
-          mostrarMensagem("Veículo registrado!", "sucesso");
+          mostrarMensagem(atualizandoFob ? "Cadastro FOB atualizado!" : "Veículo registrado!", "sucesso");
           fecharCadastro();
           limparFormularioCif("CIF");
           await renderizarCarga();
