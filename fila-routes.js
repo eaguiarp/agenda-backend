@@ -1,42 +1,43 @@
-// fila-routes.js — Fila online de motoristas (AgendaCD)
-// Uso no server.js (depois de criar `app` e `pool`):
+// fila-routes.js — Fila FOB de motoristas (AgendaCD)
+// Modelo em 2 filas (Guichê -> Carregamento). Sem QR Code, geolocalização ou SAP.
+// Uso no server.js (já existente, não precisa mudar):
 //   require('./fila-routes')(app, pool);
 //
 // Variáveis de ambiente (Railway):
-//   FILA_MONITOR_KEY  chave do monitor da portaria (obrigatória)
+//   FILA_MONITOR_KEY  chave da TV da portaria (obrigatória)
 //   FILA_ADMIN_KEY    chave da faturista/operadores (obrigatória)
-//   FILA_BASE_URL     ex.: https://seu-app.up.railway.app  (obrigatória)
-//   FILA_HORA_INICIO  hora de abertura, padrão 0
-//   FILA_HORA_FIM     hora de fechamento, padrão 23
-//   FILA_BLOQUEIO_HORAS horas mínimas após finalizar no modo normal, padrão 1
-//   FILA_GEO_LAT, FILA_GEO_LNG, FILA_GEO_RAIO_M   (opcional) trava por localização
+//   FILA_HORA_INICIO  hora de abertura da entrada pelo PWA, padrão 0
+//   FILA_HORA_FIM     hora de fechamento da entrada pelo PWA, padrão 23
+//
+// Estados de um ciclo (coluna status):
+//   fila_1 / chamado_guiche            aguardando atendimento no guichê
+//   fila_2 / chamado_carga / carregando aguardando/em carregamento (TV CARGA)
+//   carregado                          saiu carregado, aguardando "Finalizei a entrega"
+//   entrega_concluida                  ciclo encerrado (motorista volta a "vazio")
+//   ausente / cancelado                ciclo encerrado sem carregar
+// "vazio" não é gravado: é a ausência de ciclo aberto para a placa.
 
 const crypto = require('crypto');
 const express = require('express');
-const QRCode = require('qrcode');
 
 const TZ = 'America/Sao_Paulo';
-const STATUS_VALIDOS = ['aguardando', 'chamado', 'carregando', 'finalizado', 'ausente', 'cancelado'];
-const STATUS_COM_MOTIVO = ['ausente', 'cancelado'];
 const RE_PLACA = /^[A-Z]{3}[0-9][A-Z0-9][0-9]{2}$/; // antiga (ABC1234) e Mercosul (ABC1D23)
+
+const FILA1 = ['fila_1', 'chamado_guiche'];
+const FILA2 = ['fila_2', 'chamado_carga'];
+const ESPERA = [...FILA1, ...FILA2];
+const ABERTOS = [...ESPERA, 'carregando', 'carregado'];
+const STATUS_VALIDOS = [...ABERTOS, 'entrega_concluida', 'ausente', 'cancelado'];
+const STATUS_COM_MOTIVO = ['ausente', 'cancelado'];
 
 const cfg = {
   monitorKey: process.env.FILA_MONITOR_KEY || '',
   adminKey: process.env.FILA_ADMIN_KEY || '',
-  baseUrl: (process.env.FILA_BASE_URL || '').replace(/\/$/, ''),
   horaInicio: parseInt(process.env.FILA_HORA_INICIO || '0', 10),
   horaFim: parseInt(process.env.FILA_HORA_FIM || '23', 10),
-  bloqueioHoras: Number.isFinite(parseFloat(process.env.FILA_BLOQUEIO_HORAS))
-    ? parseFloat(process.env.FILA_BLOQUEIO_HORAS)
-    : 1,
-  tokenSeg: 45,
-  sessaoSeg: 180,
-  maxPorIp10min: 5,
-  geoLat: parseFloat(process.env.FILA_GEO_LAT),
-  geoLng: parseFloat(process.env.FILA_GEO_LNG),
-  geoRaio: parseFloat(process.env.FILA_GEO_RAIO_M || '300'),
+  maxPorIp10min: 15,
+  desfazerSeg: 195, // 3 min + folga de rede
 };
-cfg.geoAtiva = Number.isFinite(cfg.geoLat) && Number.isFinite(cfg.geoLng);
 
 function igual(a, b) {
   const x = Buffer.from(String(a || ''));
@@ -47,22 +48,24 @@ function igual(a, b) {
   return crypto.timingSafeEqual(x, y);
 }
 
-function distanciaM(lat1, lng1, lat2, lng2) {
-  const R = 6371000;
-  const rad = (g) => (g * Math.PI) / 180;
-  const dLat = rad(lat2 - lat1);
-  const dLng = rad(lng2 - lng1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLng / 2) ** 2;
-  return 2 * R * Math.asin(Math.sqrt(a));
-}
-
 function ipDe(req) {
   const xf = req.headers['x-forwarded-for'];
   const raw = xf ? String(xf).split(',').pop().trim() : req.socket.remoteAddress || '';
   return raw.slice(0, 64);
 }
+
+const normPlaca = (v) => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+const fmt = (col, f = 'DD/MM HH24:MI') => `to_char(${col} AT TIME ZONE '${TZ}', '${f}')`;
+
+// Ordem das filas: retidos revalidados, retidos pendentes, demais.
+const TIER = `
+  CASE
+    WHEN retido_de IS NOT NULL AND revalidado_em IS NOT NULL THEN 0
+    WHEN retido_de IS NOT NULL AND revalidado_em IS NULL THEN 1
+    ELSE 2
+  END`;
+const ORDEM_F1 = `${TIER}, registrado_em, id`;
+const ORDEM_F2 = `${TIER}, COALESCE(liberado_guiche_em, registrado_em), id`;
 
 module.exports = function montarFila(app, pool) {
   const router = express.Router();
@@ -71,6 +74,8 @@ module.exports = function montarFila(app, pool) {
     res.set('Cache-Control', 'no-store');
     next();
   });
+
+  // ---------- ESTRUTURA DO BANCO ----------
 
   async function garantirEstrutura() {
     await pool.query(`
@@ -87,13 +92,69 @@ module.exports = function montarFila(app, pool) {
       ON CONFLICT (id) DO NOTHING
     `);
     await pool.query(`
+      CREATE TABLE IF NOT EXISTS fila_motoristas (
+        id SERIAL PRIMARY KEY,
+        data_fila DATE NOT NULL,
+        placa VARCHAR(8) NOT NULL,
+        nome VARCHAR(40) NOT NULL,
+        registrado_em TIMESTAMPTZ NOT NULL DEFAULT now(),
+        ip VARCHAR(64),
+        user_agent TEXT,
+        lat NUMERIC,
+        lng NUMERIC,
+        status VARCHAR(24) NOT NULL DEFAULT 'fila_1',
+        status_alterado_em TIMESTAMPTZ,
+        status_alterado_por VARCHAR(60),
+        motivo TEXT
+      )
+    `);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS fila_log (
+        id SERIAL PRIMARY KEY,
+        fila_id INTEGER NOT NULL REFERENCES fila_motoristas(id),
+        status_anterior VARCHAR(24),
+        status_novo VARCHAR(24) NOT NULL,
+        motivo TEXT,
+        operador VARCHAR(60),
+        em TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `);
+    // status passa a caber 'entrega_concluida' (17 caracteres)
+    await pool.query(`ALTER TABLE fila_motoristas ALTER COLUMN status TYPE VARCHAR(24)`);
+    await pool.query(`ALTER TABLE fila_motoristas ALTER COLUMN status SET DEFAULT 'fila_1'`);
+    await pool.query(`ALTER TABLE fila_log ALTER COLUMN status_anterior TYPE VARCHAR(24)`);
+    await pool.query(`ALTER TABLE fila_log ALTER COLUMN status_novo TYPE VARCHAR(24)`);
+
+    await pool.query(`
       ALTER TABLE fila_motoristas
         ADD COLUMN IF NOT EXISTS em_contingencia boolean NOT NULL DEFAULT false,
         ADD COLUMN IF NOT EXISTS retido_de date,
-        ADD COLUMN IF NOT EXISTS revalidado_em timestamptz
+        ADD COLUMN IF NOT EXISTS revalidado_em timestamptz,
+        ADD COLUMN IF NOT EXISTS pedido varchar(30),
+        ADD COLUMN IF NOT EXISTS device_token varchar(80),
+        ADD COLUMN IF NOT EXISTS chamadas_guiche int NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS liberado_guiche_em timestamptz,
+        ADD COLUMN IF NOT EXISTS carregado_em timestamptz,
+        ADD COLUMN IF NOT EXISTS entrega_concluida_em timestamptz,
+        ADD COLUMN IF NOT EXISTS duracao_minutos int,
+        ADD COLUMN IF NOT EXISTS alerta_tempo varchar(10)
     `);
-    // Remove índice único diário antigo para permitir múltiplas entradas no modo normal
-   await pool.query(`
+
+    // Bloqueio de acesso remoto é por PLACA (vale mesmo sem ciclo aberto)
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS fila_bloqueios (
+        placa VARCHAR(8) PRIMARY KEY,
+        ate TIMESTAMPTZ NOT NULL,
+        motivo TEXT,
+        criado_por VARCHAR(60),
+        criado_em TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `);
+
+    await pool.query(`CREATE INDEX IF NOT EXISTS idx_fila_placa_status ON fila_motoristas (placa, status)`);
+
+    // Remove índice/constraint único diário antigo (permite vários ciclos por dia)
+    await pool.query(`
       ALTER TABLE fila_motoristas
         DROP CONSTRAINT IF EXISTS fila_motoristas_data_fila_placa_key
     `);
@@ -112,6 +173,17 @@ module.exports = function montarFila(app, pool) {
           EXECUTE format('DROP INDEX IF EXISTS %I', r.indexname);
         END LOOP;
       END $$;
+    `);
+
+    // Migra status do modelo antigo (roda sem efeito quando não há linhas antigas)
+    await pool.query(`
+      UPDATE fila_motoristas
+         SET status = CASE status
+               WHEN 'aguardando' THEN 'fila_1'
+               WHEN 'chamado'    THEN 'chamado_guiche'
+               WHEN 'finalizado' THEN 'entrega_concluida'
+             END
+       WHERE status IN ('aguardando', 'chamado', 'finalizado')
     `);
   }
 
@@ -142,26 +214,22 @@ module.exports = function montarFila(app, pool) {
     }
   };
 
+  // ---------- RELÓGIO / MODO ----------
+
   async function infoRelogio() {
     await assegurarBanco();
     const { rows } = await pool.query(`
       SELECT
-        (now() AT TIME ZONE $1)::date AS hoje,
-        ((now() AT TIME ZONE $1)::date - 1) AS ontem,
-        extract(hour FROM now() AT TIME ZONE $1)::int AS hora,
-        extract(minute FROM now() AT TIME ZONE $1)::int AS minuto
+        (now() AT TIME ZONE $1)::date::text AS hoje,
+        ((now() AT TIME ZONE $1)::date - 1)::text AS ontem,
+        extract(hour FROM now() AT TIME ZONE $1)::int AS hora
     `, [TZ]);
     return rows[0];
   }
 
   async function janela() {
     const r = await infoRelogio();
-    const h = r.hora;
-    if (h >= cfg.horaInicio && h < cfg.horaFim) {
-      return { aberta: true, hora: h, hoje: r.hoje, ontem: r.ontem };
-    } else {
-      return { aberta: false, hora: h, hoje: r.hoje, ontem: r.ontem };
-    }
+    return { aberta: r.hora >= cfg.horaInicio && r.hora < cfg.horaFim, hora: r.hora };
   }
 
   const msgFechada = () =>
@@ -177,14 +245,18 @@ module.exports = function montarFila(app, pool) {
     return rows[0] || { modo: 'normal', alterado_em: null, alterado_por: null };
   }
 
-  // Promove retidos de ontem (00h–18h sem finalizar) e marca ausentes após 07h
-  async function processarCicloContingencia() {
+  // ---------- CONTINGÊNCIA / VIRADA DO DIA ----------
+  // 1) Retém na virada quem estava em fila_1/fila_2 no modo contingência (registrado 00h–18h)
+  //    e exige revalidação das 06h às 06h59. Veículos 'carregado' e 'carregando' não entram.
+  // 2) Quem não foi retido e ficou em espera de dia anterior é cancelado.
+  // 3) Após 07h, retido que não revalidou vira 'ausente'.
+
+  async function executarCiclo() {
     const rel = await infoRelogio();
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
 
-      // 1. Retenção de ontem (00h às 18h, em contingência, não finalizado) -> entra no dia atual para revalidar das 06h às 07h
       await client.query(`
         UPDATE fila_motoristas
            SET data_fila = $1::date,
@@ -193,34 +265,54 @@ module.exports = function montarFila(app, pool) {
          WHERE data_fila = $2::date
            AND retido_de IS NULL
            AND em_contingencia = true
-           AND status <> 'finalizado'
-           AND status <> 'cancelado'
-           AND status <> 'ausente'
-           AND extract(hour FROM registrado_em AT TIME ZONE $3)::int >= 0
+           AND status = ANY($4::text[])
            AND extract(hour FROM registrado_em AT TIME ZONE $3)::int < 18
-      `, [rel.hoje, rel.ontem, TZ]);
+      `, [rel.hoje, rel.ontem, TZ, ESPERA]);
 
-      // 2. Após 07:00, quem estava retido e não revalidou entre 06:00 e 07:00 vira ausente
-      if (rel.hora >= 7) {
-        const ausentes = await client.query(`
-          UPDATE fila_motoristas
-             SET status = 'ausente',
-                 motivo = 'Não revalidou entre 06h e 07h',
+      await client.query(`
+        WITH alvo AS (
+          SELECT id, status AS anterior
+            FROM fila_motoristas
+           WHERE data_fila < $1::date
+             AND status = ANY($2::text[])
+             FOR UPDATE
+        ), upd AS (
+          UPDATE fila_motoristas f
+             SET status = 'cancelado',
+                 motivo = 'Fila encerrada na virada do dia',
                  status_alterado_em = now(),
                  status_alterado_por = 'sistema'
-           WHERE data_fila = $1::date
-             AND retido_de IS NOT NULL
-             AND revalidado_em IS NULL
-             AND status = 'aguardando'
-          RETURNING id
-        `, [rel.hoje]);
+            FROM alvo
+           WHERE f.id = alvo.id
+          RETURNING f.id, alvo.anterior
+        )
+        INSERT INTO fila_log (fila_id, status_anterior, status_novo, motivo, operador)
+        SELECT id, anterior, 'cancelado', 'Fila encerrada na virada do dia', 'sistema' FROM upd
+      `, [rel.hoje, ESPERA]);
 
-        for (const row of ausentes.rows) {
-          await client.query(`
-            INSERT INTO fila_log (fila_id, status_anterior, status_novo, motivo, operador)
-            VALUES ($1, 'aguardando', 'ausente', 'Não revalidou entre 06h e 07h', 'sistema')
-          `, [row.id]);
-        }
+      if (rel.hora >= 7) {
+        await client.query(`
+          WITH alvo AS (
+            SELECT id, status AS anterior
+              FROM fila_motoristas
+             WHERE data_fila = $1::date
+               AND retido_de IS NOT NULL
+               AND revalidado_em IS NULL
+               AND status = ANY($2::text[])
+               FOR UPDATE
+          ), upd AS (
+            UPDATE fila_motoristas f
+               SET status = 'ausente',
+                   motivo = 'Não revalidou entre 06h e 07h',
+                   status_alterado_em = now(),
+                   status_alterado_por = 'sistema'
+              FROM alvo
+             WHERE f.id = alvo.id
+            RETURNING f.id, alvo.anterior
+          )
+          INSERT INTO fila_log (fila_id, status_anterior, status_novo, motivo, operador)
+          SELECT id, anterior, 'ausente', 'Não revalidou entre 06h e 07h', 'sistema' FROM upd
+        `, [rel.hoje, ESPERA]);
       }
 
       await client.query('COMMIT');
@@ -232,221 +324,188 @@ module.exports = function montarFila(app, pool) {
     }
   }
 
-  const SQL_ORDEM = `
-    CASE
-      WHEN retido_de IS NOT NULL AND revalidado_em IS NOT NULL THEN 0
-      WHEN retido_de IS NOT NULL AND revalidado_em IS NULL THEN 1
-      ELSE 2
-    END,
-    registrado_em,
-    id
-  `;
-
-  async function posicaoDe(client, id) {
-    const { rows } = await client.query(`
-      WITH ordenada AS (
-        SELECT id, row_number() OVER (PARTITION BY data_fila ORDER BY ${SQL_ORDEM})::int AS pos
-          FROM fila_motoristas
-         WHERE data_fila = (SELECT data_fila FROM fila_motoristas WHERE id = $1)
-      )
-      SELECT pos FROM ordenada WHERE id = $1
-    `, [id]);
-    return rows[0] ? rows[0].pos : 1;
+  // Executa no máximo a cada 15s (os motoristas consultam a cada 12s)
+  let cicloPromise = null;
+  let cicloUltimo = 0;
+  function processarCiclo() {
+    if (Date.now() - cicloUltimo < 15000) {
+      return Promise.resolve();
+    }
+    if (!cicloPromise) {
+      cicloPromise = executarCiclo()
+        .then(() => { cicloUltimo = Date.now(); })
+        .finally(() => { cicloPromise = null; });
+    }
+    return cicloPromise;
   }
 
-  const SQL_HORA = `to_char(registrado_em AT TIME ZONE '${TZ}', 'DD/MM/YYYY HH24:MI:SS')`;
+  // ---------- ESTADO DA PLACA (contrato do PWA) ----------
 
-  // ---------- IMAGEM QR ----------
+  async function montarEstado(db, placa) {
+    const rel = await infoRelogio();
+    const { rows } = await db.query(`
+      SELECT id, placa, nome, pedido, status, chamadas_guiche, retido_de,
+             (revalidado_em IS NOT NULL) AS revalidado,
+             ${fmt('registrado_em')} AS registrado_txt,
+             ${fmt('liberado_guiche_em')} AS liberado_txt,
+             ${fmt('carregado_em')} AS carregado_txt
+        FROM fila_motoristas
+       WHERE placa = $1 AND status = ANY($2::text[])
+       ORDER BY id DESC
+       LIMIT 1
+    `, [placa, ABERTOS]);
 
-  router.get('/qr.png', exigirMonitor, async (req, res) => {
-    const texto = req.query.texto;
-    if (typeof texto !== 'string' || !texto || texto.length > 2048) {
-      return res.status(400).send('Parâmetro "texto" obrigatório (máximo de 2048 caracteres).');
+    if (!rows.length) {
+      const b = await db.query(`
+        SELECT motivo, ${fmt('ate')} AS ate_txt
+          FROM fila_bloqueios
+         WHERE placa = $1 AND ate > now()
+      `, [placa]);
+      const bloqueado = b.rowCount > 0;
+      return {
+        status: 'vazio',
+        placa,
+        nome: null,
+        pedido: null,
+        posicao: null,
+        previsao_minutos: null,
+        chamadas_guiche: 0,
+        registrado_em: null,
+        liberado_guiche_em: null,
+        carregado_em: null,
+        bloqueado_remoto: bloqueado,
+        motivo_bloqueio: bloqueado
+          ? `Acesso remoto suspenso até ${b.rows[0].ate_txt}${b.rows[0].motivo ? ' — ' + b.rows[0].motivo : ''}.`
+          : null,
+        precisa_revalidar: false,
+      };
     }
 
+    const r = rows[0];
+    const naFila1 = FILA1.includes(r.status);
+    const naFila2 = FILA2.includes(r.status);
+
+    let posicao = null;
+    let previsao = null;
+    if (naFila1 || naFila2) {
+      const p = await db.query(`
+        SELECT pos FROM (
+          SELECT id, row_number() OVER (ORDER BY ${naFila1 ? ORDEM_F1 : ORDEM_F2})::int AS pos
+            FROM fila_motoristas
+           WHERE data_fila = (SELECT data_fila FROM fila_motoristas WHERE id = $1)
+             AND status = ANY($2::text[])
+        ) t WHERE id = $1
+      `, [r.id, naFila1 ? FILA1 : FILA2]);
+      posicao = p.rows[0] ? p.rows[0].pos : 1;
+
+      // Previsão da Fila 1: ritmo médio de liberações no guichê nas últimas 4h
+      if (naFila1) {
+        const v = await db.query(`
+          SELECT count(*)::int AS n,
+                 extract(epoch FROM (max(liberado_guiche_em) - min(liberado_guiche_em))) / 60 AS span
+            FROM fila_motoristas
+           WHERE liberado_guiche_em > now() - interval '4 hours'
+        `);
+        const n = v.rows[0].n;
+        if (n >= 3 && v.rows[0].span > 0) {
+          const media = Math.min(30, Math.max(0.5, v.rows[0].span / (n - 1)));
+          previsao = Math.max(1, Math.round(posicao * media));
+        }
+      }
+    }
+
+    return {
+      status: r.status,
+      placa: r.placa,
+      nome: r.nome,
+      pedido: r.pedido,
+      posicao,
+      previsao_minutos: previsao,
+      chamadas_guiche: r.chamadas_guiche,
+      registrado_em: r.registrado_txt,
+      liberado_guiche_em: r.liberado_txt,
+      carregado_em: r.carregado_txt,
+      bloqueado_remoto: false, // com ciclo aberto o motorista segue normalmente
+      motivo_bloqueio: null,
+      precisa_revalidar: rel.hora === 6 && !!r.retido_de && !r.revalidado && ESPERA.includes(r.status),
+    };
+  }
+
+  async function logar(client, id, anterior, novo, motivo, operador) {
+    await client.query(
+      `INSERT INTO fila_log (fila_id, status_anterior, status_novo, motivo, operador)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [id, anterior, novo, motivo || null, operador]
+    );
+  }
+
+  // Abre transação com trava por placa (evita ciclos duplicados em cliques simultâneos)
+  async function comTravaDaPlaca(placa, fn) {
+    const client = await pool.connect();
     try {
-      const bufferPng = await QRCode.toBuffer(texto, {
-        errorCorrectionLevel: 'M',
-        margin: 4,
-        scale: 6,
-      });
-      res.type('png').set('Cache-Control', 'no-store').send(bufferPng);
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['fila:' + placa]);
+      const out = await fn(client);
+      await client.query('COMMIT');
+      return out;
     } catch (e) {
-      console.error('fila qr imagem', e);
-      res.status(500).send('Erro ao gerar QR Code.');
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      client.release();
     }
-  });
+  }
 
-  // ---------- MONITOR DA PORTARIA ----------
-
-  router.get('/qr-atual', exigirMonitor, async (req, res) => {
-    try {
-      await processarCicloContingencia();
-      const j = await janela();
-      if (!j.aberta) {
-        return res.status(403).json({ fechada: true, erro: msgFechada() });
-      }
-      const token = crypto.randomBytes(16).toString('hex');
-      const { rows } = await pool.query(
-        `INSERT INTO fila_tokens (token, expira_em)
-         VALUES ($1, now() + make_interval(secs => $2))
-         RETURNING token, extract(epoch FROM (expira_em - now()))*1000 AS restante_ms`,
-        [token, cfg.tokenSeg]
-      );
-      if (Math.random() < 0.05) {
-        pool.query(`DELETE FROM fila_tokens WHERE criado_em < now() - interval '2 days'`).catch(() => {});
-      }
-      res.json({
-        token,
-        url: `${cfg.baseUrl}/fila.html?k=${token}`,
-        restante_ms: Math.round(rows[0].restante_ms),
-      });
-    } catch (e) {
-      console.error('fila qr-atual', e);
-      res.status(500).json({ erro: 'Erro interno.' });
+  // Erro "de negócio": vira resposta HTTP sem log de falha
+  class Recusa extends Error {
+    constructor(status, corpo) {
+      super(corpo.erro || 'Recusado');
+      this.status = status;
+      this.corpo = corpo;
     }
-  });
-
-  router.get('/qr-status', exigirMonitor, async (req, res) => {
-    try {
-      await assegurarBanco();
-      const { rows } = await pool.query(
-        `SELECT (usado_em IS NOT NULL) AS usado, (expira_em <= now()) AS expirado
-         FROM fila_tokens WHERE token = $1`,
-        [String(req.query.t || '')]
-      );
-      if (!rows.length) {
-        return res.json({ usado: true, expirado: true });
-      }
-      res.json(rows[0]);
-    } catch (e) {
-      res.status(500).json({ erro: 'Erro interno.' });
+  }
+  function responderErro(res, e, rotulo) {
+    if (e instanceof Recusa) {
+      return res.status(e.status).json(e.corpo);
     }
-  });
+    console.error(rotulo, e);
+    return res.status(500).json({ erro: 'Erro interno.' });
+  }
 
-  // ---------- MOTORISTA ----------
+  // ---------- MOTORISTA (PWA) ----------
 
-  router.post('/entrar', async (req, res) => {
+  router.get('/meu-status', async (req, res) => {
     try {
-      await processarCicloContingencia();
-      const k = String((req.body && req.body.k) || '');
-      if (!/^[a-f0-9]{32}$/.test(k)) {
-        return res.status(400).json({ erro: 'QR inválido. Escaneie o QR da portaria.' });
-      }
-      const j = await janela();
-      if (!j.aberta) {
-        return res.status(403).json({ erro: msgFechada() });
-      }
-
-      const sessao = crypto.randomBytes(16).toString('hex');
-      const r = await pool.query(
-        `UPDATE fila_tokens
-            SET usado_em = now(), sessao = $2, ip = $4,
-                sessao_expira = now() + make_interval(secs => $3)
-          WHERE token = $1 AND usado_em IS NULL AND expira_em > now()
-          RETURNING extract(epoch FROM (sessao_expira - now())) AS restante_s`,
-        [k, sessao, cfg.sessaoSeg, ipDe(req)]
-      );
-      if (!r.rowCount) {
-        return res.status(410).json({ erro: 'QR expirado ou já utilizado. Escaneie novamente o QR que está na portaria.' });
-      }
-      const infoModo = await obterModo();
-      res.json({
-        sessao,
-        restante_s: Math.round(r.rows[0].restante_s),
-        geo: cfg.geoAtiva,
-        modo: infoModo.modo,
-      });
-    } catch (e) {
-      console.error('fila entrar', e);
-      res.status(500).json({ erro: 'Erro interno.' });
-    }
-  });
-
-  // Revalidação direta pelo celular (janela 06:00–07:00 para retidos)
-  router.post('/revalidar', async (req, res) => {
-    try {
-      await processarCicloContingencia();
-      const rel = await infoRelogio();
-      const placa = String((req.body && req.body.placa) || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-      const registroId = parseInt(req.body && req.body.id, 10);
-
-      if (rel.hora !== 6) {
-        return res.status(403).json({ erro: 'A revalidação de presença ocorre das 06h às 07h.' });
-      }
+      const placa = normPlaca(req.query.placa);
       if (!RE_PLACA.test(placa)) {
-        return res.status(400).json({ erro: 'Placa inválida.' });
+        return res.status(400).json({ erro: 'Placa inválida. Exemplos: ABC1234 ou ABC1D23.' });
       }
-
-      const filtroId = Number.isInteger(registroId) && registroId > 0 ? 'AND id = $3' : '';
-      const params = Number.isInteger(registroId) && registroId > 0
-        ? [placa, rel.hoje, registroId]
-        : [placa, rel.hoje];
-
-      const { rows } = await pool.query(`
-        UPDATE fila_motoristas
-           SET revalidado_em = COALESCE(revalidado_em, now())
-         WHERE placa = $1
-           AND data_fila = $2::date
-           AND retido_de IS NOT NULL
-           AND status = 'aguardando'
-           ${filtroId}
-        RETURNING id, placa, nome, ${SQL_HORA} AS registrado_txt
-      `, params);
-
-      if (!rows.length) {
-        return res.status(404).json({ erro: 'Nenhuma retenção pendente de revalidação encontrada para esta placa.' });
-      }
-
-      const posicao = await posicaoDe(pool, rows[0].id);
-      res.json({
-        ok: true,
-        revalidado: true,
-        posicao,
-        placa: rows[0].placa,
-        nome: rows[0].nome,
-        registrado_em: rows[0].registrado_txt,
-      });
+      await processarCiclo();
+      res.json(await montarEstado(pool, placa));
     } catch (e) {
-      console.error('fila revalidar', e);
-      res.status(500).json({ erro: 'Erro interno.' });
+      responderErro(res, e, 'fila meu-status');
     }
   });
 
-  router.post('/registrar', async (req, res) => {
+  router.post('/entrar-fob', async (req, res) => {
     const b = req.body || {};
-    const placa = String(b.placa || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-    const nome = String(b.nome || '').trim().split(/\s+/)[0].slice(0, 40);
-    const sessao = String(b.sessao || '');
+    const placa = normPlaca(b.placa);
+    const nome = String(b.nome || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+    const pedido = String(b.pedido || '').trim().slice(0, 30);
+    const deviceToken = String(b.device_token || '').slice(0, 80) || null;
 
     if (!RE_PLACA.test(placa)) {
       return res.status(400).json({ erro: 'Placa inválida. Exemplos: ABC1234 ou ABC1D23.' });
     }
-    if (nome.length < 2 || !/^[\p{L}'-]+$/u.test(nome)) {
-      return res.status(400).json({ erro: 'Informe seu primeiro nome.' });
+    if (nome.length < 2 || !/^\p{L}[\p{L}' .-]*$/u.test(nome)) {
+      return res.status(400).json({ erro: 'Informe o nome do motorista.' });
     }
-    if (!/^[a-f0-9]{32}$/.test(sessao)) {
-      return res.status(401).json({ erro: 'Sessão inválida. Escaneie o QR da portaria.' });
-    }
-
-    let lat = null;
-    let lng = null;
-    if (cfg.geoAtiva) {
-      lat = parseFloat(b.lat);
-      lng = parseFloat(b.lng);
-      if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-        return res.status(400).json({ erro: 'Ative a localização do celular para registrar.' });
-      }
-      if (distanciaM(cfg.geoLat, cfg.geoLng, lat, lng) > cfg.geoRaio) {
-        return res.status(403).json({ erro: 'Você precisa estar no pátio do CD para entrar na fila.' });
-      }
-    } else if (Number.isFinite(parseFloat(b.lat)) && Number.isFinite(parseFloat(b.lng))) {
-      lat = parseFloat(b.lat);
-      lng = parseFloat(b.lng);
+    if (!/^[A-Za-z0-9./-]{3,30}$/.test(pedido)) {
+      return res.status(400).json({ erro: 'Informe o número do pedido.' });
     }
 
     try {
-      await processarCicloContingencia();
+      await processarCiclo();
       const j = await janela();
       if (!j.aberta) {
         return res.status(403).json({ erro: msgFechada() });
@@ -458,171 +517,205 @@ module.exports = function montarFila(app, pool) {
         [ipDe(req)]
       );
       if (lim.rows[0].n >= cfg.maxPorIp10min) {
-        return res.status(429).json({ erro: 'Muitos registros deste aparelho. Procure a portaria.' });
-      }
-    } catch (e) {
-      return res.status(500).json({ erro: 'Erro interno.' });
-    }
-
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-
-      const s = await client.query(
-        `UPDATE fila_tokens SET sessao_usada_em = now()
-          WHERE sessao = $1 AND sessao_usada_em IS NULL AND sessao_expira > now()
-          RETURNING token`,
-        [sessao]
-      );
-      if (!s.rowCount) {
-        await client.query('ROLLBACK');
-        return res.status(401).json({ erro: 'Sessão expirada. Escaneie novamente o QR da portaria.' });
+        return res.status(429).json({ erro: 'Muitos registros deste aparelho. Procure o guichê da expedição.' });
       }
 
-      const rel = await infoRelogio();
-      const infoModo = await obterModo();
-      const emContingencia = infoModo.modo === 'contingencia';
-
-      // Janela 06h–07h: se escaneou QR e a placa já está na tabela retida como 'aguardando', revalida presença
-      if (rel.hora === 6) {
-        const retido = await client.query(`
-          UPDATE fila_motoristas
-             SET revalidado_em = COALESCE(revalidado_em, now())
-           WHERE placa = $1
-             AND data_fila = $2::date
-             AND retido_de IS NOT NULL
-             AND status = 'aguardando'
-          RETURNING id, placa, nome, ${SQL_HORA} AS registrado_txt
-        `, [placa, rel.hoje]);
-
-        if (retido.rowCount) {
-          await client.query('COMMIT');
-          const posicao = await posicaoDe(pool, retido.rows[0].id);
-          return res.json({
-            ok: true,
-            revalidado: true,
-            posicao,
-            placa: retido.rows[0].placa,
-            nome: retido.rows[0].nome,
-            registrado_em: retido.rows[0].registrado_txt,
+      await comTravaDaPlaca(placa, async (client) => {
+        const atual = await montarEstado(client, placa);
+        if (atual.status !== 'vazio') {
+          throw new Recusa(409, { erro: `A placa ${placa} já tem um ciclo em andamento.`, estado_atual: atual });
+        }
+        if (atual.bloqueado_remoto) {
+          throw new Recusa(403, {
+            erro: `${atual.motivo_bloqueio} Compareça ao guichê da expedição.`,
+            bloqueado_remoto: true,
           });
         }
-      }
-
-      // Verifica se já existe registro ativo em andamento para a placa hoje
-      const ativoHoje = await client.query(`
-        SELECT id, status, ${SQL_HORA} AS registrado_txt
-          FROM fila_motoristas
-         WHERE placa = $1
-           AND data_fila = $2::date
-           AND status IN ('aguardando', 'chamado', 'carregando')
-         ORDER BY id DESC LIMIT 1
-      `, [placa, rel.hoje]);
-
-      if (ativoHoje.rowCount) {
-        await client.query('ROLLBACK');
-        const posicao = await posicaoDe(pool, ativoHoje.rows[0].id);
-        return res.status(409).json({
-          erro: `A placa ${placa} já está na fila de hoje.`,
-          ja_registrada: true,
-          posicao,
-          registrado_em: ativoHoje.rows[0].registrado_txt,
-        });
-      }
-
-      if (emContingencia) {
-        // Na contingência, bloqueia segunda entrada no mesmo dia se já finalizou
-        const finalHoje = await client.query(`
-          SELECT id FROM fila_motoristas
-           WHERE placa = $1
-             AND data_fila = $2::date
-             AND status = 'finalizado'
-           LIMIT 1
-        `, [placa, rel.hoje]);
-
-        if (finalHoje.rowCount) {
-          await client.query('ROLLBACK');
-          return res.status(403).json({
-            erro: 'Em contingência, quem carregou só pode marcar vez novamente a partir das 00h do dia seguinte.',
-          });
-        }
-
-        // Se carregou ontem entre 06:00 e 23:59 e hoje ainda não virou 00:00 (caso janela estendida), bloqueia
-        const finalOntem = await client.query(`
-          SELECT id FROM fila_motoristas
-           WHERE placa = $1
-             AND data_fila = $2::date
-             AND status = 'finalizado'
-             AND extract(hour FROM registrado_em AT TIME ZONE $3)::int >= 6
-           LIMIT 1
-        `, [placa, rel.ontem, TZ]);
-
-        if (finalOntem.rowCount && rel.hora >= 6) {
-          await client.query('ROLLBACK');
-          return res.status(403).json({
-            erro: 'Motorista que carregou após 06h só entra novamente a partir das 00h do dia seguinte.',
-          });
-        }
-      } else {
-        // Modo normal: bloqueia por FILA_BLOQUEIO_HORAS (padrão 1h) após virar 'finalizado'
-        const bloqueio = await client.query(`
-          SELECT to_char((status_alterado_em + make_interval(hours => $2)) AT TIME ZONE $3, 'HH24:MI') AS libera_hora
-            FROM fila_motoristas
-           WHERE placa = $1
-             AND status = 'finalizado'
-             AND status_alterado_em IS NOT NULL
-             AND (status_alterado_em + make_interval(hours => $2)) > now()
-           ORDER BY status_alterado_em DESC LIMIT 1
-        `, [placa, cfg.bloqueioHoras, TZ]);
-
-        if (bloqueio.rowCount) {
-          await client.query('ROLLBACK');
-          return res.status(403).json({
-            erro: `Carregamento finalizado recentemente. Nova entrada liberada a partir das ${bloqueio.rows[0].libera_hora}.`,
-          });
-        }
-      }
-
-      const ins = await client.query(
-        `INSERT INTO fila_motoristas (data_fila, placa, nome, ip, user_agent, lat, lng, em_contingencia)
-         VALUES ($1::date, $2, $3, $4, $5, $6, $7, $8)
-         RETURNING id, ${SQL_HORA} AS registrado_txt`,
-        [
-          rel.hoje,
-          placa,
-          nome,
-          ipDe(req),
-          String(req.headers['user-agent'] || '').slice(0, 300),
-          lat,
-          lng,
-          emContingencia,
-        ]
-      );
-
-      await client.query('COMMIT');
-      const posicao = await posicaoDe(pool, ins.rows[0].id);
-      res.json({
-        ok: true,
-        id: ins.rows[0].id,
-        posicao,
-        placa,
-        nome,
-        registrado_em: ins.rows[0].registrado_txt,
+        const modo = await obterModo();
+        const rel = await infoRelogio();
+        const ins = await client.query(
+          `INSERT INTO fila_motoristas
+             (data_fila, placa, nome, pedido, ip, user_agent, device_token, em_contingencia, status)
+           VALUES ($1::date, $2, $3, $4, $5, $6, $7, $8, 'fila_1')
+           RETURNING id`,
+          [
+            rel.hoje, placa, nome, pedido, ipDe(req),
+            String(req.headers['user-agent'] || '').slice(0, 300),
+            deviceToken, modo.modo === 'contingencia',
+          ]
+        );
+        await logar(client, ins.rows[0].id, null, 'fila_1', 'Entrada pelo PWA', 'motorista');
       });
+
+      res.json(await montarEstado(pool, placa));
     } catch (e) {
-      await client.query('ROLLBACK').catch(() => {});
-      console.error('fila registrar', e);
-      res.status(500).json({ erro: 'Erro interno.' });
-    } finally {
-      client.release();
+      responderErro(res, e, 'fila entrar-fob');
     }
   });
 
-  // ---------- FATURISTA / OPERAÇÃO ----------
+  router.post('/desistir', async (req, res) => {
+    const placa = normPlaca(req.body && req.body.placa);
+    if (!RE_PLACA.test(placa)) {
+      return res.status(400).json({ erro: 'Placa inválida.' });
+    }
+    try {
+      await comTravaDaPlaca(placa, async (client) => {
+        const { rows } = await client.query(
+          `SELECT id, status FROM fila_motoristas
+            WHERE placa = $1 AND status = ANY($2::text[])
+            ORDER BY id DESC LIMIT 1 FOR UPDATE`,
+          [placa, ABERTOS]
+        );
+        if (!rows.length) {
+          return; // já está vazio
+        }
+        if (!FILA1.includes(rows[0].status)) {
+          throw new Recusa(409, { erro: 'Só é possível sair da fila enquanto aguarda o guichê.' });
+        }
+        await client.query(
+          `UPDATE fila_motoristas
+              SET status = 'cancelado', motivo = 'Desistência do motorista',
+                  status_alterado_em = now(), status_alterado_por = 'motorista'
+            WHERE id = $1`,
+          [rows[0].id]
+        );
+        await logar(client, rows[0].id, rows[0].status, 'cancelado', 'Desistência do motorista', 'motorista');
+      });
+      res.json(await montarEstado(pool, placa));
+    } catch (e) {
+      responderErro(res, e, 'fila desistir');
+    }
+  });
+
+  router.post('/finalizar-entrega', async (req, res) => {
+    const placa = normPlaca(req.body && req.body.placa);
+    if (!RE_PLACA.test(placa)) {
+      return res.status(400).json({ erro: 'Placa inválida.' });
+    }
+    try {
+      await comTravaDaPlaca(placa, async (client) => {
+        const { rows } = await client.query(
+          `SELECT id, status FROM fila_motoristas
+            WHERE placa = $1 AND status = ANY($2::text[])
+            ORDER BY id DESC LIMIT 1 FOR UPDATE`,
+          [placa, ABERTOS]
+        );
+        if (!rows.length) {
+          throw new Recusa(404, { erro: 'Nenhuma entrega pendente para esta placa.' });
+        }
+        if (rows[0].status !== 'carregado') {
+          throw new Recusa(409, { erro: 'Este veículo ainda não consta como carregado.' });
+        }
+        const u = await client.query(
+          `UPDATE fila_motoristas
+              SET status = 'entrega_concluida',
+                  entrega_concluida_em = now(),
+                  duracao_minutos = CASE WHEN carregado_em IS NULL THEN NULL
+                                         ELSE round(extract(epoch FROM (now() - carregado_em)) / 60)::int END,
+                  alerta_tempo = CASE
+                                   WHEN carregado_em IS NULL THEN NULL
+                                   WHEN now() - carregado_em < interval '30 minutes' THEN 'vermelho'
+                                   WHEN now() - carregado_em < interval '60 minutes' THEN 'amarelo'
+                                   ELSE NULL
+                                 END,
+                  status_alterado_em = now(), status_alterado_por = 'motorista'
+            WHERE id = $1
+            RETURNING duracao_minutos, alerta_tempo`,
+          [rows[0].id]
+        );
+        const d = u.rows[0];
+        await logar(
+          client, rows[0].id, 'carregado', 'entrega_concluida',
+          d.duracao_minutos != null
+            ? `Entrega em ${d.duracao_minutos} min${d.alerta_tempo ? ' (alerta ' + d.alerta_tempo + ')' : ''}`
+            : 'Entrega concluída',
+          'motorista'
+        );
+      });
+      res.json({ ok: true, status: 'vazio', placa });
+    } catch (e) {
+      responderErro(res, e, 'fila finalizar-entrega');
+    }
+  });
+
+  router.post('/desfazer-entrega', async (req, res) => {
+    const placa = normPlaca(req.body && req.body.placa);
+    if (!RE_PLACA.test(placa)) {
+      return res.status(400).json({ erro: 'Placa inválida.' });
+    }
+    try {
+      await comTravaDaPlaca(placa, async (client) => {
+        const aberto = await client.query(
+          `SELECT 1 FROM fila_motoristas WHERE placa = $1 AND status = ANY($2::text[]) LIMIT 1`,
+          [placa, ABERTOS]
+        );
+        if (aberto.rowCount) {
+          throw new Recusa(409, { erro: 'Esta placa já entrou em uma nova fila.' });
+        }
+        const { rows } = await client.query(
+          `SELECT id FROM fila_motoristas
+            WHERE placa = $1
+              AND status = 'entrega_concluida'
+              AND status_alterado_por = 'motorista'
+              AND entrega_concluida_em > now() - make_interval(secs => $2)
+            ORDER BY id DESC LIMIT 1 FOR UPDATE`,
+          [placa, cfg.desfazerSeg]
+        );
+        if (!rows.length) {
+          throw new Recusa(409, { erro: 'O prazo de 3 minutos para desfazer já passou.' });
+        }
+        await client.query(
+          `UPDATE fila_motoristas
+              SET status = 'carregado', entrega_concluida_em = NULL,
+                  duracao_minutos = NULL, alerta_tempo = NULL,
+                  status_alterado_em = now(), status_alterado_por = 'motorista'
+            WHERE id = $1`,
+          [rows[0].id]
+        );
+        await logar(client, rows[0].id, 'entrega_concluida', 'carregado', 'Entrega desfeita pelo motorista', 'motorista');
+      });
+      res.json(await montarEstado(pool, placa));
+    } catch (e) {
+      responderErro(res, e, 'fila desfazer-entrega');
+    }
+  });
+
+  // Revalidação da contingência (06h–06h59)
+  router.post('/revalidar', async (req, res) => {
+    const placa = normPlaca(req.body && req.body.placa);
+    if (!RE_PLACA.test(placa)) {
+      return res.status(400).json({ erro: 'Placa inválida.' });
+    }
+    try {
+      await processarCiclo();
+      const rel = await infoRelogio();
+      if (rel.hora !== 6) {
+        return res.status(403).json({ erro: 'A revalidação de presença ocorre das 06h às 07h.' });
+      }
+      const u = await pool.query(
+        `UPDATE fila_motoristas
+            SET revalidado_em = COALESCE(revalidado_em, now())
+          WHERE placa = $1
+            AND data_fila = $2::date
+            AND retido_de IS NOT NULL
+            AND status = ANY($3::text[])
+          RETURNING id`,
+        [placa, rel.hoje, ESPERA]
+      );
+      if (!u.rowCount) {
+        return res.status(404).json({ erro: 'Nenhuma retenção pendente de revalidação encontrada para esta placa.' });
+      }
+      res.json(await montarEstado(pool, placa));
+    } catch (e) {
+      responderErro(res, e, 'fila revalidar');
+    }
+  });
+
+  // ---------- FATURISTA / OPERAÇÃO (versão mínima; painel novo vem na próxima etapa) ----------
 
   router.get('/modo', exigirAdmin, async (req, res) => {
     try {
-      await processarCicloContingencia();
+      await processarCiclo();
       const rel = await infoRelogio();
       const m = await obterModo();
       res.json({
@@ -632,14 +725,13 @@ module.exports = function montarFila(app, pool) {
         pode_alterar: rel.hora >= 6 && rel.hora < 18,
       });
     } catch (e) {
-      console.error('fila modo get', e);
-      res.status(500).json({ erro: 'Erro interno.' });
+      responderErro(res, e, 'fila modo get');
     }
   });
 
   router.post('/modo', exigirAdmin, async (req, res) => {
     try {
-      await processarCicloContingencia();
+      await processarCiclo();
       const rel = await infoRelogio();
       const novoModo = String((req.body && req.body.modo) || '').trim().toLowerCase();
       const op = String((req.body && req.body.operador) || '').trim().slice(0, 60);
@@ -659,26 +751,21 @@ module.exports = function montarFila(app, pool) {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        await client.query(`
-          UPDATE fila_config
-             SET modo = $1,
-                 alterado_em = now(),
-                 alterado_por = $2
-           WHERE id = 1
-        `, [novoModo, op]);
-
-        let afetadosAguardando = 0;
+        await client.query(
+          `UPDATE fila_config SET modo = $1, alterado_em = now(), alterado_por = $2 WHERE id = 1`,
+          [novoModo, op]
+        );
+        let afetados = 0;
         if (novoModo === 'contingencia') {
-          const upd = await client.query(`
-            UPDATE fila_motoristas
-               SET em_contingencia = true
-             WHERE data_fila = $1::date
-               AND status = 'aguardando'
-          `, [rel.hoje]);
-          afetadosAguardando = upd.rowCount || 0;
+          const upd = await client.query(
+            `UPDATE fila_motoristas SET em_contingencia = true
+              WHERE data_fila = $1::date AND status = ANY($2::text[])`,
+            [rel.hoje, ESPERA]
+          );
+          afetados = upd.rowCount || 0;
         }
         await client.query('COMMIT');
-        res.json({ ok: true, modo: novoModo, afetados_aguardando: afetadosAguardando });
+        res.json({ ok: true, modo: novoModo, afetados_aguardando: afetados });
       } catch (e) {
         await client.query('ROLLBACK').catch(() => {});
         throw e;
@@ -686,48 +773,50 @@ module.exports = function montarFila(app, pool) {
         client.release();
       }
     } catch (e) {
-      console.error('fila modo post', e);
-      res.status(500).json({ erro: 'Erro interno.' });
+      responderErro(res, e, 'fila modo post');
     }
   });
 
+  // TV da portaria: apenas Fila 2 (coluna CARGA)
   router.get('/tv-lista', exigirMonitor, async (req, res) => {
     try {
-      await processarCicloContingencia();
+      await processarCiclo();
       const rel = await infoRelogio();
       const { rows } = await pool.query(
-        `SELECT row_number() OVER (ORDER BY ${SQL_ORDEM})::int AS posicao,
+        `SELECT row_number() OVER (ORDER BY ${ORDEM_F2})::int AS posicao,
                 id, placa, nome, status, em_contingencia, retido_de,
                 (revalidado_em IS NOT NULL) AS revalidado,
-                to_char(registrado_em AT TIME ZONE '${TZ}', 'HH24:MI:SS') AS hora
+                ${fmt('COALESCE(liberado_guiche_em, registrado_em)', 'HH24:MI:SS')} AS hora
            FROM fila_motoristas
           WHERE data_fila = $1::date
-            AND status IN ('aguardando', 'chamado', 'carregando')
-          ORDER BY ${SQL_ORDEM}`,
+            AND status IN ('fila_2', 'chamado_carga', 'carregando')
+          ORDER BY ${ORDEM_F2}`,
         [rel.hoje]
       );
       res.json({ itens: rows });
     } catch (e) {
-      console.error('fila tv-lista', e);
-      res.status(500).json({ erro: 'Erro interno.' });
+      responderErro(res, e, 'fila tv-lista');
     }
   });
 
   router.get('/lista', exigirAdmin, async (req, res) => {
     try {
-      await processarCicloContingencia();
+      await processarCiclo();
       const data = /^\d{4}-\d{2}-\d{2}$/.test(req.query.data || '') ? req.query.data : null;
       const { rows } = await pool.query(
-        `SELECT row_number() OVER (ORDER BY ${SQL_ORDEM})::int AS posicao,
-                id, placa, nome, status, motivo, em_contingencia, retido_de,
-                (revalidado_em IS NOT NULL) AS revalidado,
-                to_char(registrado_em AT TIME ZONE '${TZ}', 'HH24:MI:SS') AS hora,
-                to_char(registrado_em AT TIME ZONE '${TZ}', 'DD/MM/YYYY HH24:MI:SS') AS registrado_txt,
-                to_char(status_alterado_em AT TIME ZONE '${TZ}', 'HH24:MI:SS') AS alterado_hora,
+        `SELECT id, placa, nome, pedido, status, motivo, chamadas_guiche,
+                em_contingencia, retido_de, (revalidado_em IS NOT NULL) AS revalidado,
+                ${fmt('registrado_em', 'HH24:MI:SS')} AS hora,
+                ${fmt('registrado_em', 'DD/MM/YYYY HH24:MI:SS')} AS registrado_txt,
+                ${fmt('liberado_guiche_em', 'HH24:MI:SS')} AS liberado_hora,
+                ${fmt('carregado_em', 'HH24:MI:SS')} AS carregado_hora,
+                ${fmt('entrega_concluida_em', 'HH24:MI:SS')} AS entrega_hora,
+                duracao_minutos, alerta_tempo,
+                ${fmt('status_alterado_em', 'HH24:MI:SS')} AS alterado_hora,
                 status_alterado_por
            FROM fila_motoristas
           WHERE data_fila = COALESCE($1::date, (now() AT TIME ZONE '${TZ}')::date)
-          ORDER BY ${SQL_ORDEM}`,
+          ORDER BY ${ORDEM_F1}`,
         [data]
       );
       const d = await pool.query(
@@ -744,25 +833,42 @@ module.exports = function montarFila(app, pool) {
         itens: rows,
       });
     } catch (e) {
-      console.error('fila lista', e);
-      res.status(500).json({ erro: 'Erro interno.' });
+      responderErro(res, e, 'fila lista');
     }
   });
 
+  // Troca de status pela operação (painel do faturista).
+  // Transições permitidas (destino <- origens):
+  const TRANSICOES = {
+    fila_1: ['chamado_guiche'],
+    chamado_guiche: FILA1,
+    fila_2: [...FILA1, 'chamado_carga', 'carregando'], // liberar para Fila 2 (ou voltar à espera)
+    chamado_carga: FILA2,
+    carregando: FILA2,
+    carregado: ['fila_2', 'chamado_carga', 'carregando'],
+    ausente: ESPERA,
+    cancelado: [...ESPERA, 'carregando'], // estorno: só antes de carregar
+  };
+
+  // Regras:
+  //   chamado_guiche: soma 1 em chamadas_guiche (1/3, 2/3, 3/3). Se a placa já recebeu as 3
+  //                   chamadas e o faturista chama de novo (sem comparecimento), cai para 'ausente'.
+  //   fila_2:         grava liberado_guiche_em (só na primeira vez)
+  //   carregado:      grava carregado_em (some da TV)
   router.post('/:id/status', exigirAdmin, async (req, res) => {
     const id = parseInt(req.params.id, 10);
     const { status, motivo, operador } = req.body || {};
     if (!Number.isInteger(id)) {
       return res.status(400).json({ erro: 'Registro inválido.' });
     }
-    if (!STATUS_VALIDOS.includes(status)) {
+    if (!TRANSICOES[status]) {
       return res.status(400).json({ erro: 'Status inválido.' });
     }
     const op = String(operador || '').trim().slice(0, 60);
     if (!op) {
       return res.status(400).json({ erro: 'Informe o nome do operador.' });
     }
-    const mot = String(motivo || '').trim().slice(0, 300);
+    let mot = String(motivo || '').trim().slice(0, 300);
     if (STATUS_COM_MOTIVO.includes(status) && mot.length < 3) {
       return res.status(400).json({ erro: 'Informe o motivo.' });
     }
@@ -771,24 +877,54 @@ module.exports = function montarFila(app, pool) {
     try {
       await assegurarBanco();
       await client.query('BEGIN');
-      const atual = await client.query(`SELECT status FROM fila_motoristas WHERE id = $1 FOR UPDATE`, [id]);
+      const atual = await client.query(
+        `SELECT status, chamadas_guiche FROM fila_motoristas WHERE id = $1 FOR UPDATE`,
+        [id]
+      );
       if (!atual.rowCount) {
         await client.query('ROLLBACK');
         return res.status(404).json({ erro: 'Não encontrado.' });
       }
+      const de = atual.rows[0].status;
+      if (!TRANSICOES[status].includes(de)) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ erro: `Não é possível passar de "${de}" para "${status}".` });
+      }
+
+      let novo = status;
+      let chamadas = atual.rows[0].chamadas_guiche;
+      let derrubado = false;
+
+      if (status === 'chamado_guiche') {
+        if (chamadas >= 3) {
+          novo = 'ausente';
+          derrubado = true;
+          mot = '3 chamadas no guichê sem comparecimento';
+        } else {
+          chamadas += 1;
+        }
+      }
+
       await client.query(
         `UPDATE fila_motoristas
-            SET status = $2, motivo = $3, status_alterado_em = now(), status_alterado_por = $4
+            SET status = $2::text,
+                motivo = $3,
+                status_alterado_em = now(),
+                status_alterado_por = $4,
+                chamadas_guiche = $5,
+                liberado_guiche_em = CASE WHEN $2::text = 'fila_2'
+                                          THEN COALESCE(liberado_guiche_em, now()) ELSE liberado_guiche_em END,
+                carregado_em = CASE WHEN $2::text = 'carregado' THEN now() ELSE carregado_em END
           WHERE id = $1`,
-        [id, status, mot || null, op]
+        [id, novo, mot || null, op, chamadas]
       );
-      await client.query(
-        `INSERT INTO fila_log (fila_id, status_anterior, status_novo, motivo, operador)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [id, atual.rows[0].status, status, mot || null, op]
+      await logar(
+        client, id, de, novo,
+        novo === 'chamado_guiche' ? `Chamada ${chamadas}/3${mot ? ' — ' + mot : ''}` : mot,
+        op
       );
       await client.query('COMMIT');
-      res.json({ ok: true });
+      res.json({ ok: true, status: novo, chamadas_guiche: chamadas, derrubado });
     } catch (e) {
       await client.query('ROLLBACK').catch(() => {});
       console.error('fila status', e);
@@ -798,8 +934,148 @@ module.exports = function montarFila(app, pool) {
     }
   });
 
-  if (!cfg.monitorKey || !cfg.adminKey || !cfg.baseUrl) {
-    console.warn('[fila] Defina FILA_MONITOR_KEY, FILA_ADMIN_KEY e FILA_BASE_URL.');
+  // Cadastro rápido de motorista novo/esporádico direto na Fila 2 (sem passar pelo PWA).
+  // Não é barrado por bloqueio remoto: é exatamente o caminho do motorista penalizado.
+  router.post('/novo-fila2', exigirAdmin, async (req, res) => {
+    const b = req.body || {};
+    const placa = normPlaca(b.placa);
+    const nome = String(b.nome || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+    const pedido = String(b.pedido || '').trim().slice(0, 30) || null;
+    const op = String(b.operador || '').trim().slice(0, 60);
+
+    if (!RE_PLACA.test(placa)) {
+      return res.status(400).json({ erro: 'Placa inválida. Exemplos: ABC1234 ou ABC1D23.' });
+    }
+    if (nome.length < 2 || !/^\p{L}[\p{L}' .-]*$/u.test(nome)) {
+      return res.status(400).json({ erro: 'Informe o nome do motorista.' });
+    }
+    if (!op) {
+      return res.status(400).json({ erro: 'Informe o nome do operador.' });
+    }
+
+    try {
+      await processarCiclo();
+      const id = await comTravaDaPlaca(placa, async (client) => {
+        const atual = await montarEstado(client, placa);
+        if (atual.status !== 'vazio') {
+          throw new Recusa(409, {
+            erro: `A placa ${placa} já tem um ciclo em andamento (${atual.status}). Use as ações da linha dela.`,
+            estado_atual: atual,
+          });
+        }
+        const modo = await obterModo();
+        const rel = await infoRelogio();
+        const ins = await client.query(
+          `INSERT INTO fila_motoristas
+             (data_fila, placa, nome, pedido, ip, user_agent, em_contingencia,
+              status, liberado_guiche_em, status_alterado_em, status_alterado_por)
+           VALUES ($1::date, $2, $3, $4, $5, 'painel', $6, 'fila_2', now(), now(), $7)
+           RETURNING id`,
+          [rel.hoje, placa, nome, pedido, ipDe(req), modo.modo === 'contingencia', op]
+        );
+        await logar(client, ins.rows[0].id, null, 'fila_2', 'Cadastro direto na Fila 2 pelo painel', op);
+        return ins.rows[0].id;
+      });
+      res.json({ ok: true, id, estado: await montarEstado(pool, placa) });
+    } catch (e) {
+      responderErro(res, e, 'fila novo-fila2');
+    }
+  });
+
+  // Bloqueios de acesso remoto ativos (para a aba Relatório/Auditoria)
+  router.get('/bloqueios', exigirAdmin, async (req, res) => {
+    try {
+      await assegurarBanco();
+      const { rows } = await pool.query(
+        `SELECT placa, motivo, criado_por,
+                ${fmt('ate', 'DD/MM/YYYY HH24:MI')} AS ate_txt,
+                ${fmt('criado_em', 'DD/MM/YYYY HH24:MI')} AS criado_txt
+           FROM fila_bloqueios
+          WHERE ate > now()
+          ORDER BY ate`
+      );
+      res.json({ itens: rows });
+    } catch (e) {
+      responderErro(res, e, 'fila bloqueios');
+    }
+  });
+
+  // Aplica (ou renova) restrição de acesso remoto por placa.
+  // Corpo: { placa, horas | ate, motivo, operador }
+  //   horas: número (ex.: 24)              ate: "2026-12-05T18:00" (horário de Brasília) ou ISO com fuso
+  router.post('/bloquear', exigirAdmin, async (req, res) => {
+    const b = req.body || {};
+    const placa = normPlaca(b.placa);
+    const op = String(b.operador || '').trim().slice(0, 60);
+    const mot = String(b.motivo || '').trim().slice(0, 300);
+
+    if (!RE_PLACA.test(placa)) {
+      return res.status(400).json({ erro: 'Placa inválida.' });
+    }
+    if (!op) {
+      return res.status(400).json({ erro: 'Informe o nome do operador.' });
+    }
+    if (mot.length < 3) {
+      return res.status(400).json({ erro: 'Informe o motivo do bloqueio.' });
+    }
+
+    let ate;
+    if (b.ate) {
+      let s = String(b.ate).trim();
+      if (!/(Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+        s += '-03:00'; // sem fuso informado = horário de Brasília
+      }
+      ate = new Date(s);
+    } else if (Number.isFinite(Number(b.horas)) && Number(b.horas) > 0) {
+      ate = new Date(Date.now() + Number(b.horas) * 3600 * 1000);
+    }
+    if (!ate || Number.isNaN(ate.getTime())) {
+      return res.status(400).json({ erro: 'Informe "horas" ou uma data/hora válida em "ate".' });
+    }
+    if (ate.getTime() <= Date.now()) {
+      return res.status(400).json({ erro: 'A data/hora do bloqueio precisa estar no futuro.' });
+    }
+    if (ate.getTime() > Date.now() + 365 * 24 * 3600 * 1000) {
+      return res.status(400).json({ erro: 'O bloqueio não pode passar de 1 ano.' });
+    }
+
+    try {
+      await assegurarBanco();
+      const { rows } = await pool.query(
+        `INSERT INTO fila_bloqueios (placa, ate, motivo, criado_por)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (placa) DO UPDATE
+            SET ate = EXCLUDED.ate, motivo = EXCLUDED.motivo,
+                criado_por = EXCLUDED.criado_por, criado_em = now()
+         RETURNING placa, ${fmt('ate', 'DD/MM/YYYY HH24:MI')} AS ate_txt`,
+        [placa, ate.toISOString(), mot, op]
+      );
+      res.json({ ok: true, placa: rows[0].placa, ate: rows[0].ate_txt });
+    } catch (e) {
+      responderErro(res, e, 'fila bloquear');
+    }
+  });
+
+  // Remove a restrição de acesso remoto da placa
+  router.delete('/bloquear/:placa', exigirAdmin, async (req, res) => {
+    const placa = normPlaca(req.params.placa);
+    if (!RE_PLACA.test(placa)) {
+      return res.status(400).json({ erro: 'Placa inválida.' });
+    }
+    try {
+      await assegurarBanco();
+      const r = await pool.query(`DELETE FROM fila_bloqueios WHERE placa = $1`, [placa]);
+      if (!r.rowCount) {
+        return res.status(404).json({ erro: 'Esta placa não tem bloqueio ativo.' });
+      }
+      res.json({ ok: true, placa });
+    } catch (e) {
+      responderErro(res, e, 'fila desbloquear');
+    }
+  });
+
+  if (!cfg.monitorKey || !cfg.adminKey) {
+    console.warn('[fila] Defina FILA_MONITOR_KEY e FILA_ADMIN_KEY.');
   }
 
   app.use('/api/fila', router);
