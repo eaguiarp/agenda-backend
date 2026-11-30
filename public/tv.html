@@ -525,8 +525,15 @@
         if (status !== 200) { aviso('Não foi possível carregar a Fila FOB.'); return; }
         try {
           var res = JSON.parse(texto);
+          var placasVistas = Object.create(null);
           var itens = (res && res.itens ? res.itens : []).filter(function (it) {
-            return it.status === 'fila_2' || it.status === 'chamado_carga' || it.status === 'carregando';
+            if (it.status !== 'fila_2' && it.status !== 'chamado_carga' && it.status !== 'carregando') {
+              return false;
+            }
+            var placa = String(it.placa || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+            if (!placa || placasVistas[placa]) return false;
+            placasVistas[placa] = true;
+            return true;
           });
 
           qtdFilaFobTV = itens.length;
@@ -539,7 +546,7 @@
           var html = '';
           for (var i = 0; i < itens.length; i++) {
             var it = itens[i];
-            var posStr = String(it.posicao || (i + 1));
+            var posStr = String(i + 1);
             while (posStr.length < 3) posStr = '0' + posStr;
             var statusTag = it.status === 'carregando'
               ? ' <span class="badge badge-carregando">CARREGANDO</span>'
@@ -858,9 +865,21 @@
     function processarDados(dados) {
       var chamando       = null;
       var listaAgendados = [];
+      var agendamentosVistos = Object.create(null);
+      var hoje = dataHojeSP();
       for (var i = 0; i < dados.length; i++) {
         if (dados[i].status === 'chamando') chamando = dados[i];
-        if (dados[i].status === 'agendado') listaAgendados.push(dados[i]);
+        if (dados[i].status === 'agendado') {
+          var item = dados[i];
+          var data = String(item.data || '').slice(0, 10);
+          var tipo = String(item.tipo_operacao || '').trim().toUpperCase();
+          var placa = String(item.placa || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+          var chave = data + '|' + placa;
+          if (data >= hoje && tipo !== 'FOB' && placa && !agendamentosVistos[chave]) {
+            agendamentosVistos[chave] = true;
+            listaAgendados.push(item);
+          }
+        }
       }
       listaAgendados.sort(function(a, b) {
         return new Date(a.data + ' ' + a.hora) - new Date(b.data + ' ' + b.hora);
@@ -888,6 +907,20 @@
         ultimoChamadoID = null;
         mostrarTelaEspera();
       }
+    }
+
+    function dataHojeSP() {
+      var partes = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'America/Sao_Paulo',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).formatToParts(new Date());
+      var data = {};
+      partes.forEach(function (parte) {
+        if (parte.type !== 'literal') data[parte.type] = parte.value;
+      });
+      return data.year + '-' + data.month + '-' + data.day;
     }
 
     function renderPrincipal(chamando) {

@@ -1166,6 +1166,7 @@ async function obterFilaFob() {
 
     /* ── PRODUTOS DINÂMICOS ─────────────────── */
     let contadorProduto = 0;
+    let cadastroFobFilaId = null;
 
     function opcoesSelect() {
       return PRODUTOS_OPCOES.map(p => `<option value="${p.value}">${p.label}</option>`).join("");
@@ -1212,11 +1213,16 @@ async function obterFilaFob() {
 
     function limparFormularioCif(tipo) {
       const operacao = tipo || "CIF";
+      cadastroFobFilaId = null;
       ["cif-placa","cif-motorista","cif-transportadora"].forEach(id => {
         document.getElementById(id).value = "";
       });
       document.getElementById("cif-tipo").value = operacao;
+      document.getElementById("cif-tipo").disabled = false;
+      document.getElementById("cif-placa").readOnly = false;
       document.getElementById("cif-transp-tipo").value = operacao === "CIF" ? "transportadora" : "proprio";
+      document.getElementById("btn-registrar-cif-fob").textContent =
+        operacao === "FOB" ? "Salvar dados do FOB" : "+ Registrar entrada";
       toggleTransp();
       document.getElementById("produtos-lista").innerHTML = "";
       contadorProduto = 0;
@@ -1233,27 +1239,83 @@ async function obterFilaFob() {
       document.getElementById("cif-placa").focus();
     }
 
-    function abrirCadastroFob(id) {
+    function preencherProdutosFob(carga) {
+      let produtos = [];
+      try {
+        const parseado = JSON.parse(carga.produto || "");
+        if (Array.isArray(parseado)) produtos = parseado;
+      } catch (e) {}
+
+      if (!produtos.length && carga.produto) {
+        produtos = [{
+          produto: carga.produto,
+          quantidade: carga.quantidade,
+          nf: carga.nota_fiscal
+        }];
+      }
+      if (!produtos.length) return;
+
+      const lista = document.getElementById("produtos-lista");
+      lista.innerHTML = "";
+      contadorProduto = 0;
+      produtos.forEach(item => {
+        adicionarProduto();
+        const id = contadorProduto - 1;
+        const produto = document.getElementById(`prod-${id}`);
+        const valor = String(item.produto || "");
+        if (Array.from(produto.options).some(opcao => opcao.value === valor)) {
+          produto.value = valor;
+        }
+        document.getElementById(`qtd-${id}`).value = item.quantidade || "";
+        document.getElementById(`nf-${id}`).value = item.nf || "";
+      });
+    }
+
+    async function abrirCadastroFob(id) {
       const item = filaFobAtual.find(v => String(v.id) === String(id));
       if (!item) {
         mostrarMensagem("Este veículo não está mais na fila. Atualize a lista e tente novamente.", "erro");
         return;
       }
 
-      limparFormularioCif("FOB");
-      document.getElementById("cif-placa").value = item.placa || "";
-      document.getElementById("cif-motorista").value = item.nome || "";
-      document.getElementById("cif-tipo").value = "FOB";
-      document.getElementById("cif-transp-tipo").value = "proprio";
-      toggleTransp();
-      document.getElementById("cadastro-titulo").textContent = "Registrar veículo da Fila FOB";
-      document.getElementById("cadastro-placa-tag").textContent = `Posição ${item.posicao || "—"} · ${item.placa || ""}`;
-      const contexto = document.getElementById("cadastro-contexto");
-      contexto.textContent = "Placa e motorista foram preenchidos pela fila. Informe os produtos. O registro original continuará ativo na fila.";
-      contexto.style.display = "block";
-      document.getElementById("cadastro-overlay").classList.add("aberto");
-      document.body.style.overflow = "hidden";
-      document.querySelector("#produtos-lista select")?.focus();
+      try {
+        const res = await fetch(`${FILA_API_URL}/${id}/carga`, {
+          headers: { "x-fila-admin": filaAdminKey },
+          cache: "no-store"
+        });
+        const carga = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          mostrarMensagem(carga.erro || "Não foi possível carregar os dados deste FOB.", "erro");
+          return;
+        }
+
+        limparFormularioCif("FOB");
+        cadastroFobFilaId = Number(id);
+        document.getElementById("cif-placa").value = carga.placa || item.placa || "";
+        document.getElementById("cif-placa").readOnly = true;
+        document.getElementById("cif-motorista").value = carga.nome || item.nome || "";
+        document.getElementById("cif-tipo").value = "FOB";
+        document.getElementById("cif-tipo").disabled = true;
+
+        const transportadora = String(carga.transportadora || "").trim();
+        const ehProprio = !transportadora || transportadora.toLowerCase() === "próprio";
+        document.getElementById("cif-transp-tipo").value = ehProprio ? "proprio" : "transportadora";
+        toggleTransp();
+        if (!ehProprio) document.getElementById("cif-transportadora").value = transportadora;
+        preencherProdutosFob(carga);
+
+        document.getElementById("cadastro-titulo").textContent = "Atualizar carga FOB da Fila 2";
+        document.getElementById("cadastro-placa-tag").textContent = `Posição ${item.posicao || "—"} · ${carga.placa || item.placa || ""}`;
+        const contexto = document.getElementById("cadastro-contexto");
+        contexto.textContent = "Os dados serão atualizados na própria linha da Fila 2. Nenhuma nova listagem será criada.";
+        contexto.style.display = "block";
+        document.getElementById("btn-registrar-cif-fob").textContent = "Salvar dados do FOB";
+        document.getElementById("cadastro-overlay").classList.add("aberto");
+        document.body.style.overflow = "hidden";
+        document.querySelector("#produtos-lista select")?.focus();
+      } catch (e) {
+        mostrarMensagem("Erro de conexão ao carregar os dados do FOB.", "erro");
+      }
     }
 
     function fecharCadastro() {
@@ -1672,66 +1734,47 @@ const formChaveHtml = filaInfo.semChave
         }
       }
 
-      const agora = horaAgora();
-      const hoje  = new Date().toISOString().split("T")[0];
-      const primeiroProd = produtos[0];
-
-      const payload = {
-        data:           hoje,
-        hora:           agora,
-        hora_entrada:   agora,
-        placa,
-        motorista:      motorista      || null,
-        produto:        produtos.length > 1 ? JSON.stringify(produtos) : primeiroProd.produto,
-        tipo_operacao:  tipo,
-        transportadora: transportadora || null,
-        nota_fiscal:    primeiroProd.nf        || null,
-        quantidade:     primeiroProd.quantidade || null,
-        status:         "agendado"
-      };
+      if (tipo === "FOB" && !Number.isSafeInteger(cadastroFobFilaId)) {
+        mostrarMensagem("Abra o cadastro pelo botão da placa na Fila 2.", "erro");
+        return;
+      }
 
       const botao = document.getElementById("btn-registrar-cif-fob");
       botao.disabled = true;
       botao.textContent = "Salvando…";
       try {
         let res;
-        let atualizandoFob = false;
-
         if (tipo === "FOB") {
-          const agendamentos = await obterAgendamentos();
-          if (!Array.isArray(agendamentos)) {
-            mostrarMensagem("Não foi possível verificar cadastros FOB existentes.", "erro");
-            return;
-          }
-          const placaNormalizada = placa.replace(/[^A-Z0-9]/g, "");
-          const existente = agendamentos
-            .filter(item =>
-              String(item.tipo_operacao || "").toUpperCase() === "FOB" &&
-              String(item.placa || "").toUpperCase().replace(/[^A-Z0-9]/g, "") === placaNormalizada &&
-              !["cancelado", "finalizado"].includes(String(item.status || "").toLowerCase())
-            )
-            .sort((a, b) => Number(b.id) - Number(a.id))[0];
-
-          if (existente) {
-            const camposAtualizar = {
-              placa,
-              motorista: payload.motorista,
-              produto: payload.produto,
-              tipo_operacao: payload.tipo_operacao,
-              transportadora: payload.transportadora,
-              nota_fiscal: payload.nota_fiscal,
-              quantidade: payload.quantidade
-            };
-            res = await fetch(`${API_URL}/${existente.id}`, {
-              method: "PUT",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(camposAtualizar)
-            });
-            atualizandoFob = true;
-          }
-        }
-
-        if (!res) {
+          res = await fetch(`${FILA_API_URL}/${cadastroFobFilaId}/carga`, {
+            method: "PUT",
+            headers: {
+              "Content-Type": "application/json",
+              "x-fila-admin": filaAdminKey
+            },
+            body: JSON.stringify({
+              nome: motorista,
+              transportadora,
+              produtos,
+              operador: filaOperador
+            })
+          });
+        } else {
+          const agora = horaAgora();
+          const hoje = new Date().toISOString().split("T")[0];
+          const primeiroProd = produtos[0];
+          const payload = {
+            data: hoje,
+            hora: agora,
+            hora_entrada: agora,
+            placa,
+            motorista: motorista || null,
+            produto: produtos.length > 1 ? JSON.stringify(produtos) : primeiroProd.produto,
+            tipo_operacao: tipo,
+            transportadora: transportadora || null,
+            nota_fiscal: primeiroProd.nf || null,
+            quantidade: primeiroProd.quantidade || null,
+            status: "agendado"
+          };
           res = await fetch(API_URL, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -1740,7 +1783,10 @@ const formChaveHtml = filaInfo.semChave
         }
 
         if (res.ok) {
-          mostrarMensagem(atualizandoFob ? "Cadastro FOB atualizado!" : "Veículo registrado!", "sucesso");
+          mostrarMensagem(
+            tipo === "FOB" ? "Carga FOB atualizada na Fila 2!" : "Veículo CIF registrado!",
+            "sucesso"
+          );
           fecharCadastro();
           limparFormularioCif("CIF");
           await renderizarCarga();
@@ -1752,7 +1798,7 @@ const formChaveHtml = filaInfo.semChave
         mostrarMensagem("Erro de conexão.", "erro");
       } finally {
         botao.disabled = false;
-        botao.textContent = "+ Registrar entrada";
+        botao.textContent = cadastroFobFilaId ? "Salvar dados do FOB" : "+ Registrar entrada";
       }
     }
 

@@ -169,6 +169,10 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         ADD COLUMN IF NOT EXISTS revalidado_em timestamptz,
         ADD COLUMN IF NOT EXISTS pedido varchar(30),
         ADD COLUMN IF NOT EXISTS device_token varchar(80),
+        ADD COLUMN IF NOT EXISTS produto text,
+        ADD COLUMN IF NOT EXISTS transportadora text,
+        ADD COLUMN IF NOT EXISTS nota_fiscal text,
+        ADD COLUMN IF NOT EXISTS quantidade text,
         ADD COLUMN IF NOT EXISTS chamadas_guiche int NOT NULL DEFAULT 0,
         ADD COLUMN IF NOT EXISTS liberado_guiche_em timestamptz,
         ADD COLUMN IF NOT EXISTS carregado_em timestamptz,
@@ -920,6 +924,133 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       res.json({ itens: rows });
     } catch (e) {
       responderErro(res, e, 'fila tv-lista');
+    }
+  });
+
+  router.get('/:id/carga', exigirAdmin, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id < 1) {
+      return res.status(400).json({ erro: 'Registro inválido.' });
+    }
+
+    try {
+      await assegurarBanco();
+      const resultado = await pool.query(
+        `SELECT id, placa, nome, status, produto, transportadora, nota_fiscal, quantidade
+           FROM fila_motoristas
+          WHERE id = $1`,
+        [id]
+      );
+      if (!resultado.rowCount) {
+        return res.status(404).json({ erro: 'Veículo não encontrado na fila.' });
+      }
+      if (!['fila_2', 'chamado_carga', 'carregando'].includes(resultado.rows[0].status)) {
+        return res.status(409).json({ erro: 'Este veículo não está mais ativo na Fila 2.' });
+      }
+      res.json(resultado.rows[0]);
+    } catch (e) {
+      responderErro(res, e, 'fila carga get');
+    }
+  });
+
+  router.put('/:id/carga', exigirAdmin, async (req, res) => {
+    const id = Number(req.params.id);
+    const b = req.body || {};
+    if (!Number.isSafeInteger(id) || id < 1) {
+      return res.status(400).json({ erro: 'Registro inválido.' });
+    }
+
+    const nome = String(b.nome || '').trim().replace(/\s+/g, ' ');
+    const transportadora = String(b.transportadora || '').trim();
+    const operador = String(req.usuarioFila || b.operador || '').trim().slice(0, 60);
+    if (nome && (nome.length < 2 || nome.length > 40 || !/^\p{L}[\p{L}' .-]*$/u.test(nome))) {
+      return res.status(400).json({ erro: 'Nome do motorista inválido.' });
+    }
+    if (transportadora.length > 120) {
+      return res.status(400).json({ erro: 'Nome da transportadora muito longo.' });
+    }
+    if (!operador) {
+      return res.status(400).json({ erro: 'Informe o nome do operador.' });
+    }
+    if (!Array.isArray(b.produtos) || b.produtos.length < 1 || b.produtos.length > 20) {
+      return res.status(400).json({ erro: 'Informe os produtos da carga.' });
+    }
+
+    const produtos = [];
+    for (const item of b.produtos) {
+      const produto = String(item && item.produto || '').trim();
+      const quantidade = String(item && item.quantidade || '').trim();
+      const nf = String(item && item.nf || '').trim();
+      if (!produto || produto.length > 100 || !quantidade || quantidade.length > 80 || !nf || nf.length > 80) {
+        return res.status(400).json({ erro: 'Revise produto, quantidade e nota fiscal.' });
+      }
+      produtos.push({ produto, quantidade, nf });
+    }
+
+    let client;
+    try {
+      await assegurarBanco();
+      client = await pool.connect();
+      await client.query('BEGIN');
+      const atual = await client.query(
+        `SELECT placa, status FROM fila_motoristas WHERE id = $1 FOR UPDATE`,
+        [id]
+      );
+      if (!atual.rowCount) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ erro: 'Veículo não encontrado na fila.' });
+      }
+      if (!['fila_2', 'chamado_carga', 'carregando'].includes(atual.rows[0].status)) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ erro: 'Este veículo não está mais ativo na Fila 2.' });
+      }
+
+      const primeiroProduto = produtos[0];
+      await client.query(
+        `UPDATE fila_motoristas
+            SET nome = COALESCE(NULLIF($2, ''), nome),
+                produto = $3,
+                transportadora = $4,
+                nota_fiscal = $5,
+                quantidade = $6
+          WHERE id = $1`,
+        [
+          id,
+          nome,
+          JSON.stringify(produtos),
+          transportadora || null,
+          primeiroProduto.nf,
+          primeiroProduto.quantidade
+        ]
+      );
+      await logar(
+        client,
+        id,
+        atual.rows[0].status,
+        atual.rows[0].status,
+        'Dados da carga FOB atualizados',
+        operador
+      );
+      await client.query('COMMIT');
+
+      const placa = normPlaca(atual.rows[0].placa);
+      broadcastFilaUpdate('carga', placa);
+      res.json({
+        ok: true,
+        id,
+        placa,
+        nome: nome || undefined,
+        produto: JSON.stringify(produtos),
+        transportadora: transportadora || null,
+        nota_fiscal: primeiroProduto.nf,
+        quantidade: primeiroProduto.quantidade,
+        operador
+      });
+    } catch (e) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
+      responderErro(res, e, 'fila carga put');
+    } finally {
+      if (client) client.release();
     }
   });
 
