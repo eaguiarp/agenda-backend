@@ -28,6 +28,7 @@
       display: flex; flex-direction: column; align-items: center; justify-content: center;
       cursor: pointer; text-align: center;
     }
+    #overlay-inicio:focus { outline: 3px solid #f0b429; outline-offset: -10px; }
 
     /* --- TOPO --- */
     .topo {
@@ -250,6 +251,7 @@
       border-right: 1px solid var(--border);
     }
     .box-aviso-fob {
+      position: relative; min-width: 0; min-height: 0; overflow: hidden;
       padding: 16px 20px; border-right: 1px solid var(--border);
       display: flex; flex-direction: column; justify-content: center; gap: 8px;
       background: var(--surface);
@@ -259,28 +261,35 @@
     .box-status  { padding: 20px; background: #0d1a0f; overflow-y: auto; }
 
     #aviso-chamada-guiche {
-      position: fixed; inset: 0; z-index: 9000;
+      position: absolute; inset: 0; z-index: 2;
       display: none; align-items: center; justify-content: center;
-      padding: 24px; background: rgba(0, 0, 0, 0.92); text-align: center;
+      min-width: 0; min-height: 0; padding: clamp(6px, 1vw, 14px);
+      background: rgba(0, 0, 0, 0.96); text-align: center;
     }
     #aviso-chamada-guiche.ativo { display: flex; }
     .chamada-guiche-card {
-      width: min(900px, 100%); padding: 36px;
-      border: 3px solid #f0b429; border-radius: 16px;
-      background: #18130a; box-shadow: 0 0 60px rgba(240, 180, 41, 0.25);
+      width: 100%; height: 100%; min-width: 0; min-height: 0;
+      display: flex; flex-direction: column; justify-content: center; gap: clamp(2px, 0.6vh, 8px);
+      padding: clamp(8px, 1.2vw, 18px); overflow: hidden;
+      border: 2px solid #f0b429; border-radius: 10px;
+      background: #18130a; box-shadow: 0 0 24px rgba(240, 180, 41, 0.2);
     }
     .chamada-guiche-titulo {
-      color: #f0b429; font-size: clamp(1.5rem, 4vw, 3rem);
-      font-weight: 700; letter-spacing: 0.12em;
+      color: #f0b429; font-size: clamp(0.75rem, 1.5vw, 1.3rem);
+      font-weight: 700; letter-spacing: 0.08em;
     }
-    .chamada-guiche-nome { margin-top: 16px; color: #ddd; font-size: clamp(1.3rem, 3vw, 2rem); }
+    .chamada-guiche-nome {
+      max-width: 100%; overflow: hidden; color: #ddd;
+      font-size: clamp(0.75rem, 1.5vw, 1.25rem); text-overflow: ellipsis; white-space: nowrap;
+    }
     .chamada-guiche-placa {
-      margin: 8px 0; color: #fff; font-family: 'Roboto Condensed', sans-serif;
-      font-size: clamp(3.5rem, 10vw, 7rem); font-weight: 700; letter-spacing: 0.12em;
+      max-width: 100%; overflow: hidden; color: #fff; font-family: 'Roboto Condensed', sans-serif;
+      font-size: clamp(1.5rem, 3.8vw, 3.2rem); font-weight: 700;
+      letter-spacing: clamp(0.04em, 0.25vw, 0.1em); line-height: 1; text-overflow: ellipsis;
     }
-    .chamada-guiche-instrucao { color: #fff; font-size: clamp(1.4rem, 3vw, 2.2rem); font-weight: 700; }
-    .chamada-guiche-detalhe { margin-top: 14px; color: #f0b429; font-size: 1.2rem; }
-    .chamada-guiche-operador { margin-top: 8px; color: #999; font-size: 1rem; }
+    .chamada-guiche-instrucao { color: #fff; font-size: clamp(0.7rem, 1.5vw, 1.2rem); font-weight: 700; }
+    .chamada-guiche-detalhe { color: #f0b429; font-size: clamp(0.65rem, 1.1vw, 0.95rem); }
+    .chamada-guiche-operador { color: #999; font-size: clamp(0.6rem, 0.9vw, 0.8rem); }
 
     /* --- SCROLLBAR --- */
     ::-webkit-scrollbar { width: 3px; }
@@ -291,21 +300,10 @@
 <body>
 
   <!-- OVERLAY INICIO -->
-  <div id="overlay-inicio" onclick="iniciarPainel()">
+  <div id="overlay-inicio" role="button" tabindex="0" onclick="iniciarPainel()">
     <div style="border: 2px solid #f0b429; padding: 40px; border-radius: 10px;">
       <h1 style="color: #f0b429; margin-bottom: 20px; font-family: 'Source Sans 3', sans-serif;">PAINEL LOGÍSTICO</h1>
-      <p style="color: white; font-size: 1.2rem;">Toque para ativar o audio e iniciar</p>
-    </div>
-  </div>
-
-  <div id="aviso-chamada-guiche" role="alert" aria-live="assertive">
-    <div class="chamada-guiche-card">
-      <div class="chamada-guiche-titulo">ATENÇÃO, MOTORISTA</div>
-      <div id="chamada-guiche-nome" class="chamada-guiche-nome"></div>
-      <div id="chamada-guiche-placa" class="chamada-guiche-placa"></div>
-      <div class="chamada-guiche-instrucao">COMPAREÇA À EXPEDIÇÃO</div>
-      <div id="chamada-guiche-detalhe" class="chamada-guiche-detalhe"></div>
-      <div id="chamada-guiche-operador" class="chamada-guiche-operador"></div>
+      <p style="color: white; font-size: 1.2rem;">Pressione OK no controle remoto ou toque para ativar o áudio</p>
     </div>
   </div>
 
@@ -351,6 +349,16 @@
       <div class="label">Fila FOB — Carregamento</div>
       <div class="aviso-fob-titulo">Acompanhe a coluna [⤒] CARGA</div>
       <div class="aviso-fob-texto">Os veículos aparecem aqui após validação do pedido e checklist no guichê.</div>
+      <div id="aviso-chamada-guiche" role="alert" aria-live="assertive">
+        <div class="chamada-guiche-card">
+          <div class="chamada-guiche-titulo">ATENÇÃO, MOTORISTA</div>
+          <div id="chamada-guiche-nome" class="chamada-guiche-nome"></div>
+          <div id="chamada-guiche-placa" class="chamada-guiche-placa"></div>
+          <div class="chamada-guiche-instrucao">COMPAREÇA À EXPEDIÇÃO</div>
+          <div id="chamada-guiche-detalhe" class="chamada-guiche-detalhe"></div>
+          <div id="chamada-guiche-operador" class="chamada-guiche-operador"></div>
+        </div>
+      </div>
     </div>
     <div class="box-status">
       <div class="label">Status Patio</div>
@@ -377,7 +385,7 @@
   </div>
 
   <!-- AUDIO -->
-  <audio id="som-alerta" src="https://agenda-backend-production-5b72.up.railway.app/msn-wizz-sound.ogg?v=2"></audio>
+  <audio id="som-alerta" src="/msn-wizz-sound.ogg?v=2" preload="auto"></audio>
   <audio id="musica-fundo" src="/Sony Xperia.mp3" loop></audio>
 
   <script>
@@ -386,6 +394,7 @@
     var ultimaPlacaVoz  = '';
     var ultimaChamadaGuicheId = '';
     var chamadaGuicheTimer = null;
+    var contextoAlerta = null;
     var indiceInfo = 0;
     var dadosClima = null;
     var dadosTransito = null;
@@ -426,6 +435,81 @@
     var qtdFilaFobTV       = -1;
     var filaTvIniciada     = false;
 
+    function prepararAudioAlerta() {
+      var AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextCtor) {
+        console.warn('Web Audio não disponível; será usado o arquivo de áudio como alternativa.');
+        return;
+      }
+      try {
+        if (!contextoAlerta) contextoAlerta = new AudioContextCtor();
+        var retomada = contextoAlerta.resume();
+        if (retomada && typeof retomada.catch === 'function') {
+          retomada.catch(function (erro) { console.warn('Não foi possível ativar o áudio da TV:', erro); });
+        }
+      } catch (erro) {
+        console.warn('Não foi possível preparar o áudio da TV:', erro);
+      }
+    }
+
+    function tocarAlertaArquivo() {
+      var audio = document.getElementById('som-alerta');
+      try {
+        audio.currentTime = 0;
+        var reproducao = audio.play();
+        if (reproducao && typeof reproducao.catch === 'function') {
+          reproducao.catch(function (erro) { console.warn('O navegador da TV não reproduziu o arquivo de alerta:', erro); });
+        }
+      } catch (erro) {
+        console.warn('Falha ao reproduzir o arquivo de alerta:', erro);
+      }
+    }
+
+    function tocarAlertaGuiche() {
+      if (!contextoAlerta) {
+        tocarAlertaArquivo();
+        return;
+      }
+
+      function tocarTons() {
+        try {
+          var sequencia = [{ frequencia: 880, atraso: 0 }, { frequencia: 660, atraso: 0.2 }, { frequencia: 880, atraso: 0.4 }];
+          var agora = contextoAlerta.currentTime + 0.02;
+          sequencia.forEach(function (tom) {
+            var oscilador = contextoAlerta.createOscillator();
+            var volume = contextoAlerta.createGain();
+            var inicio = agora + tom.atraso;
+            oscilador.type = 'sine';
+            oscilador.frequency.setValueAtTime(tom.frequencia, inicio);
+            volume.gain.setValueAtTime(0.0001, inicio);
+            volume.gain.exponentialRampToValueAtTime(0.18, inicio + 0.025);
+            volume.gain.exponentialRampToValueAtTime(0.0001, inicio + 0.16);
+            oscilador.connect(volume);
+            volume.connect(contextoAlerta.destination);
+            oscilador.start(inicio);
+            oscilador.stop(inicio + 0.18);
+          });
+        } catch (erro) {
+          console.warn('Não foi possível gerar o alerta sonoro:', erro);
+          tocarAlertaArquivo();
+        }
+      }
+
+      if (contextoAlerta.state === 'suspended') {
+        var retomada = contextoAlerta.resume();
+        if (retomada && typeof retomada.then === 'function') {
+          retomada.then(tocarTons).catch(function (erro) {
+            console.warn('Não foi possível retomar o áudio da TV:', erro);
+            tocarAlertaArquivo();
+          });
+        } else {
+          tocarTons();
+        }
+      } else {
+        tocarTons();
+      }
+    }
+
     function mostrarChamadaGuiche(chamada) {
       var id = Number(chamada.id);
       var chamadas = Number(chamada.chamadas_guiche);
@@ -453,14 +537,17 @@
         document.getElementById('aviso-chamada-guiche').classList.remove('ativo');
       }, duracao);
 
-      if (!chamada.replay && window.speechSynthesis) {
-        var nome = String(chamada.nome || '');
-        var texto = 'Atenção, motorista ' + nome + ', placa ' + placa.split('').join(' ') +
-          '. Compareça à expedição. Chamada ' + chamadas + ' de três.';
-        var mensagem = new SpeechSynthesisUtterance(texto);
-        mensagem.lang = 'pt-BR';
-        window.speechSynthesis.cancel();
-        window.speechSynthesis.speak(mensagem);
+      if (!chamada.replay) {
+        tocarAlertaGuiche();
+        if (window.speechSynthesis && typeof window.SpeechSynthesisUtterance === 'function') {
+          var nome = String(chamada.nome || '');
+          var texto = 'Atenção, motorista ' + nome + ', placa ' + placa.split('').join(' ') +
+            '. Compareça à expedição. Chamada ' + chamadas + ' de três.';
+          var mensagem = new SpeechSynthesisUtterance(texto);
+          mensagem.lang = 'pt-BR';
+          window.speechSynthesis.cancel();
+          window.speechSynthesis.speak(mensagem);
+        }
       }
     }
 
@@ -591,6 +678,13 @@
         }
       });
     }
+    document.getElementById('overlay-inicio').addEventListener('keydown', function (event) {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        iniciarPainel();
+      }
+    });
+    document.getElementById('overlay-inicio').focus();
 
     let sseConnection = null;
     let sseJaConectou = false;
@@ -639,10 +733,7 @@
 
     function iniciarPainel() {
       document.getElementById('overlay-inicio').style.display = 'none';
-
-      var alerta = document.getElementById('som-alerta');
-      try { alerta.play(); } catch(e) {}
-      setTimeout(function() { alerta.pause(); alerta.currentTime = 0; }, 100);
+      prepararAudioAlerta();
 
       var musica = document.getElementById('musica-fundo');
       musica.volume = 0;
