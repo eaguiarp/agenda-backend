@@ -34,7 +34,7 @@
     <tbody id="corpo"></tbody>
   </table>
   <div class="ass"><div>Faturista</div><div>Conferência (portaria)</div></div>
-  <p class="nota">A ordem prioriza retidos revalidados, depois os aguardando revalidação e, em seguida, os demais registros por horário. Registros cancelados ou ausentes permanecem listados, com situação, para fins de auditoria.</p>
+  <p class="nota">Os ciclos ativos de toda a semana aparecem junto dos ciclos encerrados na data consultada, para fins de auditoria.</p>
 
 <script>
 (function () {
@@ -45,20 +45,15 @@
       if (r.s !== 200) { document.getElementById('erro').textContent = r.j.erro || 'Erro ao carregar. Abra pela tela de gestão.'; return; }
       var d = r.j;
       document.getElementById('meta').textContent =
-        'Fila do dia ' + d.data + ' · Modo: ' + (d.modo === 'contingencia' ? 'Contingência' : 'Normal') +
-        ' · Total de registros: ' + d.total + ' · Emitida em ' + d.emitido_em;
+        'Ciclos encerrados em ' + d.data +
+        ' · Registros exibidos: ' + d.total + ' · Emitida em ' + d.emitido_em;
       var corpo = document.getElementById('corpo');
-      d.itens.forEach(function (it) {
+      d.itens.forEach(function (it, idx) {
         var tr = document.createElement('tr');
-        [[it.posicao, 'n'], [it.registrado_txt], [it.placa, 'placa'], [it.nome], [it.status === 'aguardando' ? '' : it.status]]
+        [[idx + 1, 'n'], [it.registrado_txt], [it.placa, 'placa'], [it.nome], [it.status]]
           .forEach(function (c) { var td = document.createElement('td'); td.textContent = c[0]; if (c[1]) td.className = c[1]; tr.appendChild(td); });
-        var observacoes = [];
-        if (it.retido_de) {
-          observacoes.push(it.revalidado === true ? 'Retido · Revalidado' : 'Retido · Aguardando revalidação');
-        }
-        if (it.em_contingencia === true) observacoes.push('Contingência');
         var tdObs = document.createElement('td');
-        tdObs.textContent = observacoes.join(' · ');
+        tdObs.textContent = it.motivo || '';
         tr.appendChild(tdObs);
         corpo.appendChild(tr);
       });

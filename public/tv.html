@@ -229,8 +229,7 @@
     .badge-descarregando { background: #ff6d00; color: #000; }
     .badge-carregando    { background: #4fc3f7; color: #000; }
     .badge-finalizado    { background: #00e676; color: #000; }
-    .badge-revalidacao   { background: #f0b429; color: #000; }
-    .badge-contingencia  { background: #b39ddb; color: #000; }
+    .badge-chamada       { background: #f0b429; color: #000; }
 
     /* --- BADGES PRODUTO --- */
     .badge-produto {
@@ -525,15 +524,8 @@
         if (status !== 200) { aviso('Não foi possível carregar a Fila FOB.'); return; }
         try {
           var res = JSON.parse(texto);
-          var placasVistas = Object.create(null);
           var itens = (res && res.itens ? res.itens : []).filter(function (it) {
-            if (it.status !== 'fila_2' && it.status !== 'chamado_carga' && it.status !== 'carregando') {
-              return false;
-            }
-            var placa = String(it.placa || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-            if (!placa || placasVistas[placa]) return false;
-            placasVistas[placa] = true;
-            return true;
+            return it.status === 'fila_2' || it.status === 'chamado_carga' || it.status === 'carregando';
           });
 
           qtdFilaFobTV = itens.length;
@@ -550,14 +542,7 @@
             while (posStr.length < 3) posStr = '0' + posStr;
             var statusTag = it.status === 'carregando'
               ? ' <span class="badge badge-carregando">CARREGANDO</span>'
-              : (it.status === 'chamado_carga' ? ' <span class="badge badge-revalidacao">CHAMADO</span>' : '');
-            var extraTag = it.revalidado === true
-              ? ' <span class="badge badge-finalizado">REVALIDADO</span>'
-              : (it.retido_de ? ' <span class="badge badge-revalidacao">AGUARDANDO REVALIDAÇÃO</span>' : '');
-            if (it.em_contingencia === true) {
-              extraTag += ' <span class="badge badge-contingencia">CONTINGÊNCIA</span>';
-            }
-
+              : (it.status === 'chamado_carga' ? ' <span class="badge badge-chamada">CHAMADO</span>' : '');
             html +=
               '<div class="item-fila tipo-carga">' +
                 '<div class="fila-linha-topo">' +
@@ -565,7 +550,7 @@
                   '<span class="hora-fila-carga">' + escaparHtmlTV(it.hora || '') + '</span>' +
                 '</div>' +
                 '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">' +
-                  '<span style="font-size:0.75rem;color:#ccc;">' + escaparHtmlTV(it.nome || '') + statusTag + extraTag + '</span>' +
+                  '<span style="font-size:0.75rem;color:#ccc;">' + escaparHtmlTV(it.nome || '') + statusTag + '</span>' +
                   '<span style="font-size:0.65rem;font-weight:700;color:#888;font-family:monospace;">#' + escaparHtmlTV(posStr) + '</span>' +
                 '</div>' +
               '</div>';
@@ -590,11 +575,8 @@
     }
 
     let filaSseConnection = null;
-    let filaSseReconnectTimer = null;
-
     function conectarSseFilaTV() {
-      if (filaSseConnection) filaSseConnection.close();
-      if (filaSseReconnectTimer) clearTimeout(filaSseReconnectTimer);
+      if (filaSseConnection && filaSseConnection.readyState !== EventSource.CLOSED) return;
 
       filaSseConnection = new EventSource('/api/fila/eventos');
       filaSseConnection.onopen = atualizarFilaFobTV;
@@ -608,19 +590,13 @@
           console.error('Evento de chamada do guichê inválido:', e);
         }
       });
-      filaSseConnection.onerror = function () {
-        if (filaSseConnection) filaSseConnection.close();
-        filaSseReconnectTimer = setTimeout(conectarSseFilaTV, 3000);
-      };
     }
 
     let sseConnection = null;
-    let sseReconnectTimer = null;
     let sseJaConectou = false;
 
     function conectarSseTV() {
       if (sseConnection) sseConnection.close();
-      if (sseReconnectTimer) clearTimeout(sseReconnectTimer);
 
       var ponto = document.getElementById('ponto-conexao');
       if (ponto) ponto.style.background = '#f59e0b';
@@ -644,10 +620,22 @@
       });
       sseConnection.onerror = function() {
         if (ponto) ponto.style.background = '#ff0000';
-        if (sseConnection) sseConnection.close();
-        sseReconnectTimer = setTimeout(conectarSseTV, 3000);
       };
     }
+
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) {
+        conectarSseFilaTV();
+        atualizarTV();
+        atualizarFilaFobTV();
+      }
+    });
+    window.addEventListener('online', function () {
+      atualizarTV();
+      atualizarFilaFobTV();
+      conectarSseFilaTV();
+      conectarSseTV();
+    });
 
     function iniciarPainel() {
       document.getElementById('overlay-inicio').style.display = 'none';

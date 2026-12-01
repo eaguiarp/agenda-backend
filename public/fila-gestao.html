@@ -19,8 +19,6 @@
   button.ok { background:var(--ok); color:#fff; border-color:var(--ok); }
   button.warn { background:var(--warn); color:#fff; border-color:var(--warn); }
   button:disabled { cursor:not-allowed; opacity:.5; }
-  .modo { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
-  .modo-info { flex-basis:100%; text-align:right; color:var(--mut); font-size:12px; }
   main { padding:14px 16px; }
   .barra-topo { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; margin-bottom:10px; }
   .abas { display:flex; gap:6px; flex-wrap:wrap; }
@@ -40,9 +38,6 @@
   .st.fila_2, .st.chamado_carga, .st.carregando { color:var(--pri); }
   .st.carregado, .st.entrega_concluida { color:var(--ok); }
   .st.ausente, .st.cancelado { color:var(--err); }
-  .tag { display:inline-block; margin:3px 3px 0 0; padding:2px 7px; border-radius:99px; font-size:11px; font-weight:700; border:1px solid currentColor; }
-  .tag-retido { color:var(--mut); } .tag-ok { color:var(--ok); } .tag-warn { color:var(--warn); }
-  .tag-contingencia { color:var(--pri); }
   .alerta-amarelo { background:color-mix(in srgb, var(--warn) 14%, transparent); color:var(--warn); font-weight:700; }
   .alerta-vermelho { background:color-mix(in srgb, var(--err) 16%, transparent); color:var(--err); font-weight:800; }
   tr.inativo td { opacity:.6; }
@@ -57,11 +52,6 @@
   <h1>Fila de motoristas — FOB</h1>
   <label>Data <input type="date" id="data"></label>
   <button id="btnOp" type="button">Operador: <b id="opNome">—</b></button>
-  <div class="modo">
-    <b id="modoLabel">Modo: —</b>
-    <button id="btnModo" type="button" disabled>Carregando modo…</button>
-    <small id="modoInfo" class="modo-info">Carregando configuração do modo…</small>
-  </div>
   <button class="pri" id="btnPrint" type="button">Imprimir listagem oficial</button>
 </header>
 
@@ -71,7 +61,7 @@
       <button type="button" class="aba ativa" data-aba="fila1">Fila 1 — Guichê</button>
       <button type="button" class="aba" data-aba="fila2">Fila 2 — Carregamento</button>
       <button type="button" class="aba" data-aba="auditoria">Auditoria e Bloqueios</button>
-      <button type="button" class="aba" data-aba="todos">Todos do dia</button>
+      <button type="button" class="aba" data-aba="todos">Todos / Histórico</button>
     </div>
     <p id="info"></p>
   </div>
@@ -105,7 +95,7 @@
       <thead>
         <tr>
           <th>#</th>
-          <th>Hora</th>
+          <th>Entrada (data/hora)</th>
           <th>Placa</th>
           <th>Motorista</th>
           <th>Pedido</th>
@@ -124,7 +114,7 @@
 <script>
 (function () {
   var $ = function (id) { return document.getElementById(id); };
-  var operador = '', podeAlterarModo = false, modoAtual = null;
+  var operador = '';
   var abaAtual = 'fila1', itensCache = [];
 
   function obterOperador() {
@@ -154,7 +144,6 @@
     window.open('/fila-impressao.html' + ($('data').value ? '?data=' + $('data').value : ''), '_blank');
   };
   $('data').onchange = carregar;
-  $('btnModo').onclick = alternarModo;
 
   document.querySelectorAll('.aba').forEach(function (btn) {
     btn.onclick = function () {
@@ -276,53 +265,6 @@
       });
   }
 
-  function alternarModo() {
-    if (!podeAlterarModo) {
-      alert('O modo só pode ser alterado entre 06h e 18h.');
-      return;
-    }
-    if (!exigirOp()) return;
-
-    var novoModo = modoAtual === 'contingencia' ? 'normal' : 'contingencia';
-    var mensagem = novoModo === 'contingencia'
-      ? 'Ao ativar a Contingência, os motoristas em espera entrarão na regra de contingência. Deseja continuar?'
-      : 'Deseja voltar ao Modo Normal?';
-    if (!confirm(mensagem)) return;
-
-    fetch('/api/fila/modo', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ modo: novoModo, operador: operador })
-    })
-      .then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); })
-      .then(function (r) {
-        if (r.s !== 200 || r.j.erro) alert(r.j.erro || 'Não foi possível alterar o modo.');
-        window.location.reload();
-      })
-      .catch(function () {
-        alert('Sem conexão ao alterar o modo da fila.');
-        window.location.reload();
-      });
-  }
-
-  function renderModo(d) {
-    modoAtual = d.modo === 'contingencia' ? 'contingencia' : 'normal';
-    podeAlterarModo = d.pode_alterar === true;
-    $('modoLabel').textContent = 'Modo: ' + (modoAtual === 'contingencia' ? 'Contingência' : 'Normal');
-    $('modoInfo').textContent = 'Alterado por ' + (d.alterado_por || '—') + ' em ' + (d.alterado_em || '—') +
-      (podeAlterarModo ? '' : ' · Alteração permitida somente das 06h às 18h');
-    $('btnModo').textContent = modoAtual === 'contingencia' ? 'Voltar ao Normal' : 'Ativar Contingência';
-    $('btnModo').disabled = !podeAlterarModo;
-    $('btnModo').title = podeAlterarModo ? '' : 'O modo só pode ser alterado entre 06h e 18h.';
-  }
-
-  function tag(texto, classe) {
-    var el = document.createElement('span');
-    el.className = 'tag ' + classe;
-    el.textContent = texto;
-    return el;
-  }
-
   function celula(tr, txt, cls) {
     var td = document.createElement('td');
     td.textContent = txt == null ? '' : String(txt);
@@ -381,7 +323,7 @@
       if (inativo) tr.className = 'inativo';
 
       celula(tr, idx + 1, 'pos');
-      celula(tr, it.hora);
+      celula(tr, it.registrado_txt || it.hora);
       celula(tr, it.placa, 'placa');
       celula(tr, it.nome);
       celula(tr, it.pedido || '—');
@@ -391,12 +333,6 @@
       sp.className = 'st ' + it.status;
       sp.textContent = it.status;
       tdS.appendChild(sp);
-      if (it.retido_de) {
-        tdS.appendChild(tag('Retido', 'tag-retido'));
-        tdS.appendChild(tag(it.revalidado === true ? 'Revalidado' : 'Aguardando revalidação',
-          it.revalidado === true ? 'tag-ok' : 'tag-warn'));
-      }
-      if (it.em_contingencia === true) tdS.appendChild(tag('Contingência', 'tag-contingencia'));
       tr.appendChild(tdS);
 
       celula(tr, (it.chamadas_guiche || 0) + '/3');
@@ -447,47 +383,33 @@
       })
       .catch(function () { $('erro').textContent = 'Sem conexão com o servidor.'; });
 
-    fetch('/api/fila/modo', { cache: 'no-store' })
-      .then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); })
-      .then(function (r) {
-        if (r.s !== 200) {
-          podeAlterarModo = false;
-          $('btnModo').disabled = true;
-          $('modoLabel').textContent = 'Modo: indisponível';
-          $('modoInfo').textContent = r.j.erro || 'Não foi possível consultar o modo da fila.';
-          if (r.s === 401) $('erro').textContent = 'Sessão inválida. Recarregue a página e autentique novamente.';
-          return;
-        }
-        renderModo(r.j);
-      })
-      .catch(function () {
-        podeAlterarModo = false;
-        $('btnModo').disabled = true;
-        $('modoLabel').textContent = 'Modo: indisponível';
-        $('modoInfo').textContent = 'Sem conexão ao consultar o modo da fila.';
-      });
   }
 
   obterOperador();
   carregar();
 
   var filaEventSource = null;
-  var filaReconnectTimer = null;
   function conectarEventosFila() {
-    if (filaEventSource) filaEventSource.close();
-    if (filaReconnectTimer) clearTimeout(filaReconnectTimer);
+    if (filaEventSource && filaEventSource.readyState !== EventSource.CLOSED) return;
     filaEventSource = new EventSource('/api/fila/eventos');
     filaEventSource.addEventListener('fila-update', function () {
       carregar();
+      if (abaAtual === 'auditoria') carregarBloqueios();
     });
     filaEventSource.onopen = function () {
       carregar();
     };
-    filaEventSource.onerror = function () {
-      if (filaEventSource) filaEventSource.close();
-      filaReconnectTimer = setTimeout(conectarEventosFila, 3000);
-    };
   }
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden) {
+      conectarEventosFila();
+      carregar();
+    }
+  });
+  window.addEventListener('online', function () {
+    conectarEventosFila();
+    carregar();
+  });
   conectarEventosFila();
 })();
 </script>

@@ -6,8 +6,6 @@
 // Variáveis de ambiente (Railway):
 //   FILA_MONITOR_KEY  chave da TV da portaria (obrigatória)
 //   FILA_ADMIN_KEY    chave da faturista/operadores (obrigatória)
-//   FILA_HORA_INICIO  hora de abertura da entrada pelo PWA, padrão 0
-//   FILA_HORA_FIM     hora de fechamento da entrada pelo PWA, padrão 23
 //
 // Estados de um ciclo (coluna status):
 //   fila_1 / chamado_guiche            aguardando atendimento no guichê
@@ -25,6 +23,7 @@ const RE_PLACA = /^[A-Z]{3}[0-9][A-Z0-9][0-9]{2}$/; // antiga (ABC1234) e Mercos
 
 const FILA1 = ['fila_1', 'chamado_guiche'];
 const FILA2 = ['fila_2', 'chamado_carga'];
+const FILA2_ATIVOS = [...FILA2, 'carregando'];
 const ESPERA = [...FILA1, ...FILA2];
 const ABERTOS = [...ESPERA, 'carregando', 'carregado'];
 const STATUS_VALIDOS = [...ABERTOS, 'entrega_concluida', 'ausente', 'cancelado'];
@@ -33,8 +32,6 @@ const STATUS_COM_MOTIVO = ['ausente', 'cancelado'];
 const cfg = {
   monitorKey: process.env.FILA_MONITOR_KEY || '',
   adminKey: process.env.FILA_ADMIN_KEY || '',
-  horaInicio: parseInt(process.env.FILA_HORA_INICIO || '0', 10),
-  horaFim: parseInt(process.env.FILA_HORA_FIM || '23', 10),
   maxPorIp10min: 15,
   desfazerSeg: 195, // 3 min + folga de rede
 };
@@ -57,15 +54,8 @@ function ipDe(req) {
 const normPlaca = (v) => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 const fmt = (col, f = 'DD/MM HH24:MI') => `to_char(${col} AT TIME ZONE '${TZ}', '${f}')`;
 
-// Ordem das filas: retidos revalidados, retidos pendentes, demais.
-const TIER = `
-  CASE
-    WHEN retido_de IS NOT NULL AND revalidado_em IS NOT NULL THEN 0
-    WHEN retido_de IS NOT NULL AND revalidado_em IS NULL THEN 1
-    ELSE 2
-  END`;
-const ORDEM_F1 = `${TIER}, registrado_em, id`;
-const ORDEM_F2 = `${TIER}, COALESCE(liberado_guiche_em, registrado_em), id`;
+const ORDEM_F1 = 'registrado_em, id';
+const ORDEM_F2 = 'COALESCE(liberado_guiche_em, registrado_em), id';
 
 module.exports = function montarFila(app, pool, verificarAcesso) {
   const router = express.Router();
@@ -116,19 +106,6 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
 
   async function garantirEstrutura() {
     await pool.query(`
-      CREATE TABLE IF NOT EXISTS fila_config (
-        id int PRIMARY KEY DEFAULT 1,
-        modo text NOT NULL DEFAULT 'normal',
-        alterado_em timestamptz NOT NULL DEFAULT now(),
-        alterado_por text
-      )
-    `);
-    await pool.query(`
-      INSERT INTO fila_config (id, modo, alterado_por)
-      VALUES (1, 'normal', 'sistema')
-      ON CONFLICT (id) DO NOTHING
-    `);
-    await pool.query(`
       CREATE TABLE IF NOT EXISTS fila_motoristas (
         id SERIAL PRIMARY KEY,
         data_fila DATE NOT NULL,
@@ -164,9 +141,6 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
 
     await pool.query(`
       ALTER TABLE fila_motoristas
-        ADD COLUMN IF NOT EXISTS em_contingencia boolean NOT NULL DEFAULT false,
-        ADD COLUMN IF NOT EXISTS retido_de date,
-        ADD COLUMN IF NOT EXISTS revalidado_em timestamptz,
         ADD COLUMN IF NOT EXISTS pedido varchar(30),
         ADD COLUMN IF NOT EXISTS device_token varchar(80),
         ADD COLUMN IF NOT EXISTS produto text,
@@ -275,105 +249,65 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     res.status(401).json({ erro: 'Autenticação inválida.' });
   };
 
-  // ---------- RELÓGIO / MODO ----------
+  // ---------- RELÓGIO / JANELA SEMANAL ----------
 
   async function infoRelogio() {
     await assegurarBanco();
     const { rows } = await pool.query(`
       SELECT
         (now() AT TIME ZONE $1)::date::text AS hoje,
-        ((now() AT TIME ZONE $1)::date - 1)::text AS ontem,
-        extract(hour FROM now() AT TIME ZONE $1)::int AS hora
+        extract(dow FROM now() AT TIME ZONE $1)::int AS dia_semana,
+        extract(hour FROM now() AT TIME ZONE $1)::int AS hora,
+        extract(minute FROM now() AT TIME ZONE $1)::int AS minuto
     `, [TZ]);
     return rows[0];
   }
 
   async function janela() {
     const r = await infoRelogio();
-    return { aberta: r.hora >= cfg.horaInicio && r.hora < cfg.horaFim, hora: r.hora };
+    const aberta = r.dia_semana >= 1 && r.dia_semana <= 5 ||
+      r.dia_semana === 6 && (r.hora < 12 || r.hora === 12 && r.minuto === 0);
+    return { aberta };
   }
 
   const msgFechada = () =>
-    `Fila online fechada. Funciona das ${String(cfg.horaInicio).padStart(2, '0')}h às ${String(cfg.horaFim).padStart(2, '0')}h.`;
-
-  async function obterModo() {
-    await assegurarBanco();
-    const { rows } = await pool.query(
-      `SELECT modo, to_char(alterado_em AT TIME ZONE $1, 'DD/MM/YYYY HH24:MI:SS') AS alterado_em, alterado_por
-         FROM fila_config WHERE id = 1`,
-      [TZ]
-    );
-    return rows[0] || { modo: 'normal', alterado_em: null, alterado_por: null };
-  }
-
-  // ---------- CONTINGÊNCIA / VIRADA DO DIA ----------
-  // 1) Retém na virada quem estava em fila_1/fila_2 no modo contingência (registrado 00h–18h)
-  //    e exige revalidação das 06h às 06h59. Veículos 'carregado' e 'carregando' não entram.
-  // 2) Quem não foi retido e ficou em espera de dia anterior é cancelado.
-  // 3) Após 07h, retido que não revalidou vira 'ausente'.
+    'Fila online fechada. A entrada funciona de segunda-feira (00h) a sábado (12h), no horário de Brasília.';
 
   async function executarCiclo() {
     const rel = await infoRelogio();
+    const fechamentoSemanal = rel.dia_semana === 0 ||
+      rel.dia_semana === 6 && (rel.hora > 12 || rel.hora === 12 && rel.minuto >= 1);
     const client = await pool.connect();
+    let placasEncerradas = [];
     try {
       await client.query('BEGIN');
 
-      await client.query(`
-        UPDATE fila_motoristas
-           SET data_fila = $1::date,
-               retido_de = data_fila,
-               revalidado_em = NULL
-         WHERE data_fila = $2::date
-           AND retido_de IS NULL
-           AND em_contingencia = true
-           AND status = ANY($4::text[])
-           AND extract(hour FROM registrado_em AT TIME ZONE $3)::int < 18
-      `, [rel.hoje, rel.ontem, TZ, ESPERA]);
-
-      await client.query(`
+      if (fechamentoSemanal) {
+        const encerradas = await client.query(`
         WITH alvo AS (
-          SELECT id, status AS anterior
+          SELECT id, placa, status AS anterior
             FROM fila_motoristas
-           WHERE data_fila < $1::date
-             AND status = ANY($2::text[])
+           WHERE status = ANY($1::text[])
              FOR UPDATE
         ), upd AS (
           UPDATE fila_motoristas f
              SET status = 'cancelado',
-                 motivo = 'Fila encerrada na virada do dia',
+                 motivo = 'Fila encerrada no fechamento semanal (sábado 12h)',
                  status_alterado_em = now(),
                  status_alterado_por = 'sistema'
             FROM alvo
            WHERE f.id = alvo.id
-          RETURNING f.id, alvo.anterior
-        )
-        INSERT INTO fila_log (fila_id, status_anterior, status_novo, motivo, operador)
-        SELECT id, anterior, 'cancelado', 'Fila encerrada na virada do dia', 'sistema' FROM upd
-      `, [rel.hoje, ESPERA]);
-
-      if (rel.hora >= 7) {
-        await client.query(`
-          WITH alvo AS (
-            SELECT id, status AS anterior
-              FROM fila_motoristas
-             WHERE data_fila = $1::date
-               AND retido_de IS NOT NULL
-               AND revalidado_em IS NULL
-               AND status = ANY($2::text[])
-               FOR UPDATE
-          ), upd AS (
-            UPDATE fila_motoristas f
-               SET status = 'ausente',
-                   motivo = 'Não revalidou entre 06h e 07h',
-                   status_alterado_em = now(),
-                   status_alterado_por = 'sistema'
-              FROM alvo
-             WHERE f.id = alvo.id
-            RETURNING f.id, alvo.anterior
-          )
+          RETURNING f.id, f.placa, alvo.anterior
+        ), logs AS (
           INSERT INTO fila_log (fila_id, status_anterior, status_novo, motivo, operador)
-          SELECT id, anterior, 'ausente', 'Não revalidou entre 06h e 07h', 'sistema' FROM upd
-        `, [rel.hoje, ESPERA]);
+          SELECT id, anterior, 'cancelado',
+                 'Fila encerrada no fechamento semanal (sábado 12h)', 'sistema'
+            FROM upd
+          RETURNING fila_id
+        )
+        SELECT upd.placa FROM upd JOIN logs ON logs.fila_id = upd.id
+        `, [FILA1]);
+        placasEncerradas = encerradas.rows.map((r) => r.placa);
       }
 
       await client.query('COMMIT');
@@ -383,9 +317,10 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     } finally {
       client.release();
     }
+    return placasEncerradas;
   }
 
-  // Executa no máximo a cada 15s (os motoristas consultam a cada 12s)
+  // Executa a verificação no máximo a cada 15s.
   let cicloPromise = null;
   let cicloUltimo = 0;
   function processarCiclo() {
@@ -394,7 +329,10 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     }
     if (!cicloPromise) {
       cicloPromise = executarCiclo()
-        .then(() => { cicloUltimo = Date.now(); })
+        .then((placasEncerradas) => {
+          cicloUltimo = Date.now();
+          for (const placa of placasEncerradas) broadcastFilaUpdate('fechamento-semanal', placa);
+        })
         .finally(() => { cicloPromise = null; });
     }
     return cicloPromise;
@@ -403,10 +341,8 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
   // ---------- ESTADO DA PLACA (contrato do PWA) ----------
 
   async function montarEstado(db, placa) {
-    const rel = await infoRelogio();
     const { rows } = await db.query(`
-      SELECT id, placa, nome, pedido, status, chamadas_guiche, retido_de,
-             (revalidado_em IS NOT NULL) AS revalidado,
+      SELECT id, placa, nome, pedido, status, chamadas_guiche,
              ${fmt('registrado_em')} AS registrado_txt,
              ${fmt('liberado_guiche_em')} AS liberado_txt,
              ${fmt('carregado_em')} AS carregado_txt
@@ -438,13 +374,12 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         motivo_bloqueio: bloqueado
           ? `Acesso remoto suspenso até ${b.rows[0].ate_txt}${b.rows[0].motivo ? ' — ' + b.rows[0].motivo : ''}.`
           : null,
-        precisa_revalidar: false,
       };
     }
 
     const r = rows[0];
     const naFila1 = FILA1.includes(r.status);
-    const naFila2 = FILA2.includes(r.status);
+    const naFila2 = FILA2_ATIVOS.includes(r.status);
 
     let posicao = null;
     let previsao = null;
@@ -453,10 +388,9 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         SELECT pos FROM (
           SELECT id, row_number() OVER (ORDER BY ${naFila1 ? ORDEM_F1 : ORDEM_F2})::int AS pos
             FROM fila_motoristas
-           WHERE data_fila = (SELECT data_fila FROM fila_motoristas WHERE id = $1)
-             AND status = ANY($2::text[])
+           WHERE status = ANY($2::text[])
         ) t WHERE id = $1
-      `, [r.id, naFila1 ? FILA1 : FILA2]);
+      `, [r.id, naFila1 ? FILA1 : FILA2_ATIVOS]);
       posicao = p.rows[0] ? p.rows[0].pos : 1;
 
       // Previsão da Fila 1: ritmo médio de liberações no guichê nas últimas 4h
@@ -488,7 +422,6 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       carregado_em: r.carregado_txt,
       bloqueado_remoto: false, // com ciclo aberto o motorista segue normalmente
       motivo_bloqueio: null,
-      precisa_revalidar: rel.hora === 6 && !!r.retido_de && !r.revalidado && ESPERA.includes(r.status),
     };
   }
 
@@ -587,7 +520,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       })}\n\n`);
     }
 
-    req.on('close', () => {
+    res.on('close', () => {
       clearInterval(client.heartbeat);
       filaSseClients.delete(client);
     });
@@ -650,17 +583,16 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
             bloqueado_remoto: true,
           });
         }
-        const modo = await obterModo();
         const rel = await infoRelogio();
         const ins = await client.query(
           `INSERT INTO fila_motoristas
-             (data_fila, placa, nome, pedido, ip, user_agent, device_token, em_contingencia, status)
-           VALUES ($1::date, $2, $3, $4, $5, $6, $7, $8, 'fila_1')
+             (data_fila, placa, nome, pedido, ip, user_agent, device_token, status)
+           VALUES ($1::date, $2, $3, $4, $5, $6, $7, 'fila_1')
            RETURNING id`,
           [
             rel.hoje, placa, nome, pedido, ipDe(req),
             String(req.headers['user-agent'] || '').slice(0, 300),
-            deviceToken, modo.modo === 'contingencia',
+            deviceToken,
           ]
         );
         await logar(client, ins.rows[0].id, null, 'fila_1', 'Entrada pelo PWA', 'motorista');
@@ -805,121 +737,18 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     }
   });
 
-  // Revalidação da contingência (06h–06h59)
-  router.post('/revalidar', async (req, res) => {
-    const placa = normPlaca(req.body && req.body.placa);
-    if (!RE_PLACA.test(placa)) {
-      return res.status(400).json({ erro: 'Placa inválida.' });
-    }
-    try {
-      await processarCiclo();
-      const rel = await infoRelogio();
-      if (rel.hora !== 6) {
-        return res.status(403).json({ erro: 'A revalidação de presença ocorre das 06h às 07h.' });
-      }
-      const u = await pool.query(
-        `UPDATE fila_motoristas
-            SET revalidado_em = COALESCE(revalidado_em, now())
-          WHERE placa = $1
-            AND data_fila = $2::date
-            AND retido_de IS NOT NULL
-            AND status = ANY($3::text[])
-          RETURNING id`,
-        [placa, rel.hoje, ESPERA]
-      );
-      if (!u.rowCount) {
-        return res.status(404).json({ erro: 'Nenhuma retenção pendente de revalidação encontrada para esta placa.' });
-      }
-      broadcastFilaUpdate('revalidar', placa);
-      res.json(await montarEstado(pool, placa));
-    } catch (e) {
-      responderErro(res, e, 'fila revalidar');
-    }
-  });
-
-  // ---------- FATURISTA / OPERAÇÃO (versão mínima; painel novo vem na próxima etapa) ----------
-
-  router.get('/modo', exigirAdmin, async (req, res) => {
-    try {
-      await processarCiclo();
-      const rel = await infoRelogio();
-      const m = await obterModo();
-      res.json({
-        modo: m.modo,
-        alterado_em: m.alterado_em,
-        alterado_por: m.alterado_por,
-        pode_alterar: rel.hora >= 6 && rel.hora < 18,
-      });
-    } catch (e) {
-      responderErro(res, e, 'fila modo get');
-    }
-  });
-
-  router.post('/modo', exigirAdmin, async (req, res) => {
-    try {
-      await processarCiclo();
-      const rel = await infoRelogio();
-      const novoModo = String((req.body && req.body.modo) || '').trim().toLowerCase();
-      const op = String(req.usuarioFila || (req.body && req.body.operador) || '').trim().slice(0, 60);
-
-      if (rel.hora < 6 || rel.hora >= 18) {
-        return res.status(403).json({
-          erro: 'A chave de modo (Normal / Contingência) só pode ser alterada entre 06h e 18h.',
-        });
-      }
-      if (novoModo !== 'normal' && novoModo !== 'contingencia') {
-        return res.status(400).json({ erro: 'Modo inválido. Use normal ou contingencia.' });
-      }
-      if (!op) {
-        return res.status(400).json({ erro: 'Informe o nome do operador.' });
-      }
-
-      const modoAtual = await obterModo();
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
-        await client.query(
-          `UPDATE fila_config SET modo = $1, alterado_em = now(), alterado_por = $2 WHERE id = 1`,
-          [novoModo, op]
-        );
-        let afetados = 0;
-        if (novoModo === 'contingencia') {
-          const upd = await client.query(
-            `UPDATE fila_motoristas SET em_contingencia = true
-              WHERE data_fila = $1::date AND status = ANY($2::text[])`,
-            [rel.hoje, ESPERA]
-          );
-          afetados = upd.rowCount || 0;
-        }
-        await client.query('COMMIT');
-        if (modoAtual.modo !== novoModo) broadcastFilaUpdate('modo');
-        res.json({ ok: true, modo: novoModo, afetados_aguardando: afetados });
-      } catch (e) {
-        await client.query('ROLLBACK').catch(() => {});
-        throw e;
-      } finally {
-        client.release();
-      }
-    } catch (e) {
-      responderErro(res, e, 'fila modo post');
-    }
-  });
-
   // TV da portaria: apenas Fila 2 (coluna CARGA)
   router.get('/tv-lista', exigirMonitor, async (req, res) => {
     try {
       await processarCiclo();
-      const rel = await infoRelogio();
       const { rows } = await pool.query(
         `SELECT row_number() OVER (ORDER BY ${ORDEM_F2})::int AS posicao,
-                id, placa, nome, status, em_contingencia, retido_de,
-                (revalidado_em IS NOT NULL) AS revalidado,
+                id, placa, nome, status,
                 ${fmt('COALESCE(liberado_guiche_em, registrado_em)', 'HH24:MI:SS')} AS hora
            FROM fila_motoristas
-          WHERE data_fila = $1::date
-            AND status IN ('fila_2', 'chamado_carga', 'carregando')
+          WHERE status = ANY($1::text[])
           ORDER BY ${ORDEM_F2}`,
-        [rel.hoje]
+        [FILA2_ATIVOS]
       );
       res.json({ itens: rows });
     } catch (e) {
@@ -1060,7 +889,6 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       const data = /^\d{4}-\d{2}-\d{2}$/.test(req.query.data || '') ? req.query.data : null;
       const { rows } = await pool.query(
         `SELECT id, placa, nome, pedido, status, motivo, chamadas_guiche,
-                em_contingencia, retido_de, (revalidado_em IS NOT NULL) AS revalidado,
                 ${fmt('registrado_em', 'HH24:MI:SS')} AS hora,
                 ${fmt('registrado_em', 'DD/MM/YYYY HH24:MI:SS')} AS registrado_txt,
                 ${fmt('liberado_guiche_em', 'HH24:MI:SS')} AS liberado_hora,
@@ -1070,20 +898,30 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
                 ${fmt('status_alterado_em', 'HH24:MI:SS')} AS alterado_hora,
                 status_alterado_por
            FROM fila_motoristas
-          WHERE data_fila = COALESCE($1::date, (now() AT TIME ZONE '${TZ}')::date)
-          ORDER BY ${ORDEM_F1}`,
-        [data]
+          WHERE status = ANY($2::text[])
+             OR data_fila = COALESCE($1::date, (now() AT TIME ZONE '${TZ}')::date)
+          ORDER BY CASE
+                     WHEN status = ANY($3::text[]) THEN 0
+                     WHEN status = ANY($4::text[]) THEN 1
+                     WHEN status = 'carregado' THEN 2
+                     ELSE 3
+                   END,
+                   CASE
+                     WHEN status = ANY($3::text[]) THEN registrado_em
+                     WHEN status = ANY($4::text[]) THEN COALESCE(liberado_guiche_em, registrado_em)
+                     ELSE registrado_em
+                   END,
+                   id`,
+        [data, ABERTOS, FILA1, FILA2_ATIVOS]
       );
       const d = await pool.query(
         `SELECT to_char(COALESCE($1::date, (now() AT TIME ZONE '${TZ}')::date), 'DD/MM/YYYY') AS data_txt,
                 to_char(now() AT TIME ZONE '${TZ}', 'DD/MM/YYYY HH24:MI:SS') AS emitido_em`,
         [data]
       );
-      const modoInfo = await obterModo();
       res.json({
         data: d.rows[0].data_txt,
         emitido_em: d.rows[0].emitido_em,
-        modo: modoInfo.modo,
         total: rows.length,
         itens: rows,
       });
@@ -1233,15 +1071,14 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
             estado_atual: atual,
           });
         }
-        const modo = await obterModo();
         const rel = await infoRelogio();
         const ins = await client.query(
           `INSERT INTO fila_motoristas
-             (data_fila, placa, nome, pedido, ip, user_agent, em_contingencia,
+             (data_fila, placa, nome, pedido, ip, user_agent,
               status, liberado_guiche_em, status_alterado_em, status_alterado_por)
-           VALUES ($1::date, $2, $3, $4, $5, 'painel', $6, 'fila_2', now(), now(), $7)
+           VALUES ($1::date, $2, $3, $4, $5, 'painel', 'fila_2', now(), now(), $6)
            RETURNING id`,
-          [rel.hoje, placa, nome, pedido, ipDe(req), modo.modo === 'contingencia', op]
+          [rel.hoje, placa, nome, pedido, ipDe(req), op]
         );
         await logar(client, ins.rows[0].id, null, 'fila_2', 'Cadastro direto na Fila 2 pelo painel', op);
         return ins.rows[0].id;

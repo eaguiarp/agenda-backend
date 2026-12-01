@@ -324,17 +324,7 @@
     <button type="button" class="btn-sec" onclick="location.reload()">Tentar novamente</button>
   </div>
 
-  <!-- 2. REVALIDAÇÃO CONTINGÊNCIA (06h às 07h) -->
-  <form id="revalidacao" class="card hidden" autocomplete="off">
-    <h2 style="font-size:19px;margin:0 0 8px">Revalidação de Presença (06h às 07h)</h2>
-    <p class="aviso" style="margin-top:0">Seu registro ficou retido da operação anterior. Confirme sua placa para manter sua vez.</p>
-    <label for="placaRevalidacao">Placa do veículo</label>
-    <input id="placaRevalidacao" maxlength="8" inputmode="text" autocapitalize="characters" required>
-    <button id="btnRevalidar" type="submit">Confirmar presença na fila</button>
-    <div id="revalidacaoMsg" class="msg err hidden"></div>
-  </form>
-
-  <!-- 3. ESTADO: VAZIO (ENTRADA NA FILA 1 - GUICHÊ) -->
+  <!-- 2. ESTADO: VAZIO (ENTRADA NA FILA 1 - GUICHÊ) -->
   <form id="form" class="card hidden" autocomplete="off">
     <div class="msg warn" style="margin-top:0;margin-bottom:12px;">
       Isto é uma <b>fila</b>, não é agendamento. Compareça à expedição com o <b>checklist preenchido</b> quando chegar sua vez — se não atender em até 3 chamadas, perderá a vez.
@@ -353,7 +343,7 @@
     <p class="aviso">A entrada só é liberada quando o veículo está com status <b>Vazio</b>.</p>
   </form>
 
-  <!-- 4. ESTADO: FILA 1 (AGUARDANDO GUICHÊ) -->
+  <!-- 3. ESTADO: FILA 1 (AGUARDANDO GUICHÊ) -->
   <div id="telaFila1" class="card hidden">
     <div id="boxChamadaGuiche" class="chamada-alerta hidden"></div>
     <p class="pri-title">⏳ Fila 1 — Atendimento Guichê</p>
@@ -375,7 +365,7 @@
     <button type="button" class="link-trocar" id="btnTrocarF1">Consultar outra placa</button>
   </div>
 
-  <!-- 5. ESTADO: FILA 2 (LIBERADO NO GUICHÊ -> AGUARDANDO CARREGAMENTO / TV) -->
+  <!-- 4. ESTADO: FILA 2 (LIBERADO NO GUICHÊ -> AGUARDANDO CARREGAMENTO / TV) -->
   <div id="telaFila2" class="card hidden">
     <div id="boxChamadaDoca" class="chamada-alerta hidden"></div>
     <p class="ok-title">✔ Liberado — Fila de Carregamento</p>
@@ -391,7 +381,7 @@
     <button type="button" class="link-trocar" id="btnTrocarF2">Consultar outra placa</button>
   </div>
 
-  <!-- 6. ESTADO: CARREGADO (EM TRÂNSITO -> AGUARDANDO ENTREGA) -->
+  <!-- 5. ESTADO: CARREGADO (EM TRÂNSITO -> AGUARDANDO ENTREGA) -->
   <div id="telaCarregado" class="card hidden">
     <p class="warn-title">🚚 Veículo Carregado</p>
     <p class="aviso" style="margin-top:0">Para entrar novamente na fila, finalize a entrega abaixo após descarregar no cliente.</p>
@@ -416,10 +406,8 @@
 <script>
 (function () {
   var $ = function (id) { return document.getElementById(id); };
-  var TELAS = ['carregando', 'erro', 'revalidacao', 'form', 'telaFila1', 'telaFila2', 'telaCarregado'];
-  var pollTimer = null;
+  var TELAS = ['carregando', 'erro', 'form', 'telaFila1', 'telaFila2', 'telaCarregado'];
   var filaEventSource = null;
-  var filaReconnectTimer = null;
   var filaPlacaMonitorada = '';
   var ultimaChamadaAlertada = 0;
 
@@ -465,14 +453,9 @@
   }
 
   function limparPerfilParaTroca() {
-    clearInterval(pollTimer);
     if (filaEventSource) {
       filaEventSource.close();
       filaEventSource = null;
-    }
-    if (filaReconnectTimer) {
-      clearTimeout(filaReconnectTimer);
-      filaReconnectTimer = null;
     }
     filaPlacaMonitorada = '';
     try { localStorage.removeItem('fila_motorista_perfil'); } catch (e) {}
@@ -505,14 +488,11 @@
 
   function iniciarMonitoramento(placa) {
     var normalizada = normalizarPlaca(placa);
-    filaPlacaMonitorada = normalizada;
-    if (filaReconnectTimer) {
-      clearTimeout(filaReconnectTimer);
-      filaReconnectTimer = null;
-    }
-    if (filaEventSource) filaEventSource.close();
-
     if (!normalizada) return;
+    if (filaPlacaMonitorada === normalizada && filaEventSource &&
+        filaEventSource.readyState !== EventSource.CLOSED) return;
+    filaPlacaMonitorada = normalizada;
+    if (filaEventSource) filaEventSource.close();
     filaEventSource = new EventSource('/api/fila/eventos?placa=' + encodeURIComponent(normalizada));
     filaEventSource.addEventListener('fila-update', function () {
       consultarStatusPlaca(filaPlacaMonitorada, true);
@@ -520,38 +500,25 @@
     filaEventSource.onopen = function () {
       consultarStatusPlaca(filaPlacaMonitorada, true);
     };
-    filaEventSource.onerror = function () {
-      if (filaEventSource) filaEventSource.close();
-      filaReconnectTimer = setTimeout(function () {
-        iniciarMonitoramento(filaPlacaMonitorada);
-      }, 3000);
-    };
   }
 
   // Renderiza o estado exato retornado pelo backend para a placa
   function aplicarEstado(dados) {
     // 1. Se houver bloqueio de acesso remoto aplicado pelo faturista
     if (dados.bloqueado_remoto) {
-      clearInterval(pollTimer);
+      iniciarMonitoramento(dados.placa);
       return erro(
         dados.motivo_bloqueio || 'Acesso remoto temporariamente suspenso.',
         'Compareça presencialmente ao guichê da expedição para liberar sua entrada.'
       );
     }
 
-    // 2. Se ficou retido na contingência e está na janela 06h–06h59
-    if (dados.precisa_revalidar) {
-      clearInterval(pollTimer);
-      $('placaRevalidacao').value = dados.placa || '';
-      mostrar('revalidacao');
-      return;
-    }
-
     var st = (dados.status || 'vazio').toLowerCase();
 
     // ESTADO: VAZIO -> libera formulário para entrar na Fila 1
     if (st === 'vazio') {
-      clearInterval(pollTimer);
+      $('formMsg').textContent = '';
+      $('formMsg').classList.add('hidden');
       var perfil = lerPerfilSalvo();
       if (perfil) {
         $('placa').value = perfil.placa || '';
@@ -620,7 +587,6 @@
 
     // ESTADO: CARREGADO (aguardando motorista clicar "Finalizei a entrega")
     if (st === 'carregado') {
-      clearInterval(pollTimer);
       $('cPlaca').textContent = dados.placa;
       $('cNome').textContent = dados.nome || '';
       $('cPedido').textContent = dados.pedido || '-';
@@ -651,10 +617,8 @@
   }
 
   // Máscara automática das placas
-  ['placa', 'placaRevalidacao'].forEach(function (id) {
-    $(id).addEventListener('input', function () {
-      this.value = normalizarPlaca(this.value);
-    });
+  $('placa').addEventListener('input', function () {
+    this.value = normalizarPlaca(this.value);
   });
 
   // Botões para trocar/consultar outra placa
@@ -664,11 +628,15 @@
 
   document.addEventListener('visibilitychange', function () {
     if (!document.hidden && filaPlacaMonitorada) {
+      iniciarMonitoramento(filaPlacaMonitorada);
       consultarStatusPlaca(filaPlacaMonitorada, true);
     }
   });
   window.addEventListener('online', function () {
-    if (filaPlacaMonitorada) iniciarMonitoramento(filaPlacaMonitorada);
+    if (filaPlacaMonitorada) {
+      iniciarMonitoramento(filaPlacaMonitorada);
+      consultarStatusPlaca(filaPlacaMonitorada, true);
+    }
   });
 
   // Submit: Entrar na Fila 1 (somente se status for Vazio)
@@ -710,38 +678,14 @@
         aplicarEstado(r.j.estado_atual);
         return;
       }
+      if (r.status === 403 && r.j.bloqueado_remoto) {
+        salvarPerfil(placa, nome);
+        iniciarMonitoramento(placa);
+      }
       falha(r.j.erro || 'Não foi possível entrar na fila.');
     }).catch(function () {
       falha('Sem conexão com o servidor. Tente novamente.');
     });
-  });
-
-  // Submit: Revalidação contingência (06h às 07h)
-  $('revalidacao').addEventListener('submit', function (e) {
-    e.preventDefault();
-    var btn = $('btnRevalidar'), m = $('revalidacaoMsg');
-    m.classList.add('hidden');
-    btn.disabled = true;
-    btn.textContent = 'Confirmando…';
-
-    var placa = normalizarPlaca($('placaRevalidacao').value);
-    apiPost('/api/fila/revalidar', { placa: placa })
-      .then(function (r) {
-        btn.disabled = false;
-        btn.textContent = 'Confirmar presença na fila';
-        if (r.status === 200) {
-          aplicarEstado(r.j);
-          return;
-        }
-        m.textContent = r.j.erro || 'Não foi possível revalidar.';
-        m.classList.remove('hidden');
-      })
-      .catch(function () {
-        btn.disabled = false;
-        btn.textContent = 'Confirmar presença na fila';
-        m.textContent = 'Sem conexão com o servidor.';
-        m.classList.remove('hidden');
-      });
   });
 
   // Ação: Desistir da Fila 1 -> volta para Vazio
