@@ -667,7 +667,7 @@ function tocarBipeReserva() {
       conectarSseFilaTV();
     }
 
-    let filaSseConnection = null;
+    Var filaSseConnection = null;
     function conectarSseFilaTV() {
       if (filaSseConnection && filaSseConnection.readyState !== EventSource.CLOSED) return;
 
@@ -692,8 +692,8 @@ function tocarBipeReserva() {
     });
     document.getElementById('overlay-inicio').focus();
 
-    let sseConnection = null;
-    let sseJaConectou = false;
+    Var sseConnection = null;
+    Var sseJaConectou = false;
 
     function conectarSseTV() {
       if (sseConnection) sseConnection.close();
@@ -737,31 +737,26 @@ function tocarBipeReserva() {
       conectarSseTV();
     });
 
-    function iniciarPainel() {
-      document.getElementById('overlay-inicio').style.display = 'none';
-      prepararAudioAlerta();
+   function iniciarPainel() {
+  document.getElementById('overlay-inicio').style.display = 'none';
+  prepararAudioAlerta();
 
-       var idsAudio = ['som-aeroporto', 'musica-fundo'];
-  idsAudio.forEach(function(id) {
-    var el = document.getElementById(id);
-    if (el) {
-      el.volume = 1.0;
-      el.muted = false;
-      var p = el.play();
-      if (p && typeof p.then === 'function') {
-        p.then(function() {
-          // Para o som-aeroporto não tocar inteiro no clique inicial, pausamos se quiser,
-          // ou deixamos tocar 1x como confirmação sonora para o controlador!
-          if (id === 'musica-fundo') {
-            el.pause();
-            el.currentTime = 0;
-          }
-        }).catch(function(err) {
-          console.warn('Erro ao destravar ' + id + ':', err);
+  // Destrava o som-aeroporto no clique do controlador (e já testa o som na hora!)
+  var audioAero = document.getElementById('som-aeroporto');
+  if (audioAero) {
+    audioAero.volume = 1.0;
+    audioAero.muted = false;
+    try {
+      var p = audioAero.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(function() {
+          tocarBipeReserva(); // Se a TV rejeitar o MP3, já toca o bipe sintetizado no clique
         });
       }
+    } catch (e) {
+      tocarBipeReserva();
     }
-  });
+  }
 
   setInterval(atualizarRelogio, 1000);
   setInterval(atualizarDados, 3600000);
@@ -1002,9 +997,10 @@ function tocarBipeReserva() {
         esconderTelaEspera();
         if (ultimoChamadoID !== chamando.id) {
           ultimoChamadoID = chamando.id;
-          try { document.getElementById('som-alerta').play(); } catch(e) {}
+          tocarAlertaGuiche();
           anunciarVoz(chamando.placa, chamando.motorista);
         }
+      }
       } else {
         ultimaPlacaVoz  = '';
         ultimoChamadoID = null;
