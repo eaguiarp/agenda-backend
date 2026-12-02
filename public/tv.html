@@ -667,7 +667,7 @@ function tocarBipeReserva() {
       conectarSseFilaTV();
     }
 
-    Var filaSseConnection = null;
+    var filaSseConnection = null;
     function conectarSseFilaTV() {
       if (filaSseConnection && filaSseConnection.readyState !== EventSource.CLOSED) return;
 
@@ -692,8 +692,8 @@ function tocarBipeReserva() {
     });
     document.getElementById('overlay-inicio').focus();
 
-    Var sseConnection = null;
-    Var sseJaConectou = false;
+    var sseConnection = null;
+    var sseJaConectou = false;
 
     function conectarSseTV() {
       if (sseConnection) sseConnection.close();
@@ -1000,7 +1000,7 @@ function tocarBipeReserva() {
           tocarAlertaGuiche();
           anunciarVoz(chamando.placa, chamando.motorista);
         }
-      }
+      
       } else {
         ultimaPlacaVoz  = '';
         ultimoChamadoID = null;
