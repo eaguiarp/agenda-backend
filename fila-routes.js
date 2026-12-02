@@ -96,6 +96,39 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     }
   }
 
+  // ---------- AVISOS PARA A TV (escritos pela expedição) ----------
+  // Um aviso por vez, só em memória (some se o servidor reiniciar) e expira sozinho.
+  const AVISO_TIPOS = ['aviso', 'atencao'];
+  const AVISO_MAX_CARACTERES = 200;
+  let avisoAtual = null; // { id, tipo, texto, operador, fim }
+  let avisoTimer = null;
+
+  function avisoPublico(a) {
+    return {
+      id: a.id,
+      tipo: a.tipo,
+      texto: a.texto,
+      operador: a.operador,
+      // tempo restante medido pelo servidor: a TV não depende do próprio relógio
+      restante_ms: Math.max(0, a.fim - Date.now()),
+    };
+  }
+
+  // Só quem não filtra por placa (TV e painel de gestão) recebe; o PWA do motorista não.
+  function broadcastAviso(evento, dados) {
+    const message = `event: ${evento}\ndata: ${JSON.stringify(dados)}\n\n`;
+    for (const client of Array.from(filaSseClients)) {
+      if (client.placa) continue;
+      try {
+        client.res.write(message);
+      } catch (e) {
+        clearInterval(client.heartbeat);
+        filaSseClients.delete(client);
+        client.res.end();
+      }
+    }
+  }
+
   router.use(express.json({ limit: '10kb' }));
   router.use((req, res, next) => {
     res.set('Cache-Control', 'no-store');
@@ -518,6 +551,11 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         ...chamadaRecente,
         replay: true
       })}\n\n`);
+    }
+
+    // TV/painel que conectou (ou reconectou) com um aviso no ar: reexibe sem tocar o som
+    if (!placa && avisoAtual && avisoAtual.fim > Date.now()) {
+      res.write(`event: aviso\ndata: ${JSON.stringify({ ...avisoPublico(avisoAtual), replay: true })}\n\n`);
     }
 
     res.on('close', () => {
@@ -1040,6 +1078,52 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     } finally {
       client.release();
     }
+  });
+
+  // Aviso para a TV da portaria. Corpo: { tipo: 'aviso' | 'atencao', texto, segundos?, operador? }
+  // O nome no rodapé da TV é o usuário autenticado (req.usuarioFila); 'operador' só vale
+  // quando o acesso é pela chave x-fila-admin.
+  router.post('/aviso', exigirAdmin, (req, res) => {
+    const b = req.body || {};
+    const tipo = String(b.tipo || '').trim().toLowerCase();
+    const texto = String(b.texto || '').replace(/\s+/g, ' ').trim();
+    const op = String(req.usuarioFila || b.operador || '').trim().slice(0, 60);
+    let seg = Math.round(Number(b.segundos));
+    if (!Number.isFinite(seg)) seg = 60;
+    seg = Math.min(1800, Math.max(10, seg));
+
+    if (!AVISO_TIPOS.includes(tipo)) {
+      return res.status(400).json({ erro: 'Escolha o tipo: Aviso ou Atenção.' });
+    }
+    if (texto.length < 3) {
+      return res.status(400).json({ erro: 'Escreva a mensagem do aviso.' });
+    }
+    if (texto.length > AVISO_MAX_CARACTERES) {
+      return res.status(400).json({ erro: `A mensagem pode ter no máximo ${AVISO_MAX_CARACTERES} caracteres.` });
+    }
+    if (!op) {
+      return res.status(400).json({ erro: 'Não foi possível identificar quem está enviando.' });
+    }
+
+    const aviso = { id: Date.now(), tipo, texto, operador: op, fim: Date.now() + seg * 1000 };
+    avisoAtual = aviso;
+    clearTimeout(avisoTimer);
+    avisoTimer = setTimeout(() => {
+      if (avisoAtual && avisoAtual.id === aviso.id) avisoAtual = null;
+    }, seg * 1000);
+
+    console.log(`[fila] aviso TV (${tipo}) por ${op}: ${texto}`);
+    const dados = avisoPublico(aviso);
+    broadcastAviso('aviso', dados);
+    res.json({ ok: true, ...dados });
+  });
+
+  // Tira o aviso da TV
+  router.delete('/aviso', exigirAdmin, (req, res) => {
+    avisoAtual = null;
+    clearTimeout(avisoTimer);
+    broadcastAviso('aviso-limpar', { ts: Date.now() });
+    res.json({ ok: true });
   });
 
   // Cadastro rápido de motorista novo/esporádico direto na Fila 2 (sem passar pelo PWA).

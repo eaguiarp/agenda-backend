@@ -291,6 +291,29 @@
     .chamada-guiche-detalhe { color: #f0b429; font-size: clamp(0.65rem, 1.1vw, 0.95rem); }
     .chamada-guiche-operador { color: #999; font-size: clamp(0.6rem, 0.9vw, 0.8rem); }
 
+    /* --- AVISO DA EXPEDIÇÃO (texto escrito pelo painel de gestão) --- */
+    #aviso-tv {
+      position: fixed; top: 52px; left: 0; width: 65vw; height: calc(62vh - 52px);
+      z-index: 6000; display: none; flex-direction: column;
+      align-items: center; justify-content: center; text-align: center;
+      padding: 2vh 3vw; background: #0a0a0a; border: 6px solid #f0b429;
+    }
+    #aviso-tv.ativo { display: flex; }
+    #aviso-tv.atencao { background: #1a0d00; border-color: #ff6d00; }
+    .aviso-tv-rotulo {
+      font-family: 'Roboto Condensed', sans-serif; font-weight: 700;
+      font-size: 3vw; letter-spacing: 0.3em; padding: 0.4vh 2vw;
+      border-radius: 6px; background: #f0b429; color: #000; margin-bottom: 2.5vh;
+    }
+    #aviso-tv.atencao .aviso-tv-rotulo { background: #ff6d00; }
+    .aviso-tv-texto {
+      color: #fff; font-weight: 700; line-height: 1.2;
+      max-width: 100%; max-height: 100%; overflow: hidden; word-wrap: break-word;
+    }
+    .aviso-tv-rodape {
+      margin-top: 2.5vh; color: #bbb; font-size: 1.5vw; letter-spacing: 0.08em;
+    }
+
     /* --- SCROLLBAR --- */
     ::-webkit-scrollbar { width: 3px; }
     ::-webkit-scrollbar-track { background: transparent; }
@@ -305,6 +328,13 @@
       <h1 style="color: #f0b429; margin-bottom: 20px; font-family: 'Source Sans 3', sans-serif;">PAINEL LOGÍSTICO</h1>
       <p style="color: white; font-size: 1.2rem;">Pressione OK no controle remoto ou toque para ativar o áudio</p>
     </div>
+  </div>
+
+  <!-- AVISO DA EXPEDIÇÃO -->
+  <div id="aviso-tv" role="alert" aria-live="assertive">
+    <div class="aviso-tv-rotulo" id="aviso-tv-rotulo">AVISO</div>
+    <div class="aviso-tv-texto" id="aviso-tv-texto"></div>
+    <div class="aviso-tv-rodape" id="aviso-tv-rodape"></div>
   </div>
 
   <!-- MODO MADRUGADA -->
@@ -470,7 +500,7 @@
   var audio = document.getElementById('som-aeroporto');
 
   if (audio) {
-    audio.currentTime = 0; // Garante que o som comece do zero se houver chamadas seguidas
+    try { audio.currentTime = 0; } catch (e) {}
     var promessa = audio.play();
 
     if (promessa !== undefined) {
@@ -520,14 +550,15 @@ function tocarBipeReserva() {
       var id = Number(chamada.id);
       var chamadas = Number(chamada.chamadas_guiche);
       var placa = String(chamada.placa || '').trim();
-      if (!Number.isInteger(id) || !placa || chamadas < 1 || chamadas > 3) return;
+      if (!isFinite(id) || !placa || !(chamadas >= 1 && chamadas <= 3)) return;
 
       var chave = id + ':' + chamadas;
       if (chave === ultimaChamadaGuicheId) return;
       ultimaChamadaGuicheId = chave;
 
-      var ts = Number(chamada.ts) || Date.now();
-      var duracao = Math.max(0, 15000 - (Date.now() - ts));
+      // idade da chamada medida pelo servidor (não depende do relógio da TV)
+      var idade = Number(chamada.idade_ms) || 0;
+      var duracao = Math.max(0, 15000 - idade);
       if (!duracao) return;
 
       document.getElementById('chamada-guiche-nome').textContent = String(chamada.nome || 'Motorista');
@@ -551,11 +582,59 @@ function tocarBipeReserva() {
             '. Compareça à expedição. Chamada ' + chamadas + ' de três.';
           var mensagem = new SpeechSynthesisUtterance(texto);
           mensagem.lang = 'pt-BR';
-          window.speechSynthesis.cancel();
-          window.speechSynthesis.speak(mensagem);
+          try {
+            window.speechSynthesis.cancel();
+            setTimeout(function () {
+              try { window.speechSynthesis.speak(mensagem); } catch (e) {}
+            }, 150);
+          } catch (e) {}
         }
       }
     }
+
+    // ---------- AVISO DA EXPEDIÇÃO ----------
+    var avisoTV = null;            // { tipo, texto, operador, fimLocal }
+    var chamandoAgoraTV = false;   // chamada de placa tem prioridade sobre o aviso
+
+    function mostrarAvisoTV(dados) {
+      var restante = Number(dados.restante_ms);
+      if (!(restante > 0)) return;
+      var antes = avisoTV && avisoTV.id === dados.id;
+      avisoTV = {
+        id: dados.id,
+        tipo: dados.tipo === 'atencao' ? 'atencao' : 'aviso',
+        texto: String(dados.texto || ''),
+        operador: String(dados.operador || ''),
+        // contado no relógio da própria TV a partir do tempo restante informado pelo servidor
+        fimLocal: Date.now() + restante
+      };
+      desenharAvisoTV();
+      if (!dados.replay && !antes) tocarAlertaArquivo();
+    }
+
+    function limparAvisoTV() {
+      avisoTV = null;
+      desenharAvisoTV();
+    }
+
+    function desenharAvisoTV() {
+      var el = document.getElementById('aviso-tv');
+      if (!el) return;
+      if (avisoTV && Date.now() >= avisoTV.fimLocal) avisoTV = null;
+      if (!avisoTV || chamandoAgoraTV) {
+        el.className = '';
+        return;
+      }
+      var texto = avisoTV.texto;
+      var tamanho = texto.length <= 40 ? 4.4 : texto.length <= 90 ? 3.4 : texto.length <= 140 ? 2.7 : 2.2;
+      var quem = avisoTV.operador ? avisoTV.operador.charAt(0).toUpperCase() + avisoTV.operador.slice(1) : '';
+      document.getElementById('aviso-tv-rotulo').textContent = avisoTV.tipo === 'atencao' ? 'ATENÇÃO' : 'AVISO';
+      document.getElementById('aviso-tv-texto').textContent = texto;
+      document.getElementById('aviso-tv-texto').style.fontSize = tamanho + 'vw';
+      document.getElementById('aviso-tv-rodape').textContent = 'Expedição' + (quem ? ' \u00b7 ' + quem : '');
+      el.className = 'ativo' + (avisoTV.tipo === 'atencao' ? ' atencao' : '');
+    }
+    setInterval(desenharAvisoTV, 1000);
 
     function lerChaveTV() {
       try {
@@ -671,7 +750,7 @@ function tocarBipeReserva() {
     function conectarSseFilaTV() {
       if (filaSseConnection && filaSseConnection.readyState !== EventSource.CLOSED) return;
 
-      filaSseConnection = new EventSource('/api/fila/eventos');
+      filaSseConnection = new EventSource('/api/fila/eventos?chave=' + encodeURIComponent(CHAVE_MONITOR_TV));
       filaSseConnection.onopen = atualizarFilaFobTV;
       filaSseConnection.addEventListener('fila-update', function () {
         atualizarFilaFobTV();
@@ -683,6 +762,10 @@ function tocarBipeReserva() {
           console.error('Evento de chamada do guichê inválido:', e);
         }
       });
+      filaSseConnection.addEventListener('aviso', function (event) {
+        try { mostrarAvisoTV(JSON.parse(event.data)); } catch (e) {}
+      });
+      filaSseConnection.addEventListener('aviso-limpar', function () { limparAvisoTV(); });
     }
     document.getElementById('overlay-inicio').addEventListener('keydown', function (event) {
       if (event.key === 'Enter' || event.key === ' ') {
@@ -979,6 +1062,8 @@ function tocarBipeReserva() {
           }
         }
       }
+      chamandoAgoraTV = !!chamando;
+      desenharAvisoTV();
       listaAgendados.sort(function(a, b) {
         return new Date(a.data + ' ' + a.hora) - new Date(b.data + ' ' + b.hora);
       });
@@ -1136,6 +1221,18 @@ function tocarBipeReserva() {
                 '<span class="badge badge-finalizado">OK</span></div>';
       }
       el.innerHTML = html;
+    }
+
+    // TESTE DE SOM: abra a TV com ?teste=1 e aperte 5 (simula chamada) ou 6 (simula aviso)
+    if (/[?&]teste=1/.test(window.location.search)) {
+      document.addEventListener('keydown', function (e) {
+        if (e.key === '5' || e.keyCode === 53 || e.keyCode === 101) {
+          mostrarChamadaGuiche({ id: Date.now(), placa: 'ABC1D23', nome: 'Teste', chamadas_guiche: 1, operador: 'Teste', idade_ms: 0 });
+        }
+        if (e.key === '6' || e.keyCode === 54 || e.keyCode === 102) {
+          mostrarAvisoTV({ id: Date.now(), tipo: 'atencao', texto: 'Motoristas: a fila de carregamento está parada por 15 minutos. Aguardem no pátio.', operador: 'teste', restante_ms: 15000 });
+        }
+      });
     }
   </script>
 </body>

@@ -68,6 +68,31 @@
 
   <div id="erro"></div>
 
+  <!-- Aviso para a TV da portaria -->
+  <form id="formAviso" class="card-box">
+    <div class="form-inline">
+      <b>Aviso na TV:</b>
+      <select id="avTipo" title="Rótulo que aparece na TV">
+        <option value="aviso">AVISO</option>
+        <option value="atencao">ATENÇÃO</option>
+      </select>
+      <input id="avTexto" maxlength="200" placeholder="Escreva a mensagem que vai aparecer na TV" style="flex:1;min-width:260px" required>
+      <select id="avTempo" title="Quanto tempo fica na TV">
+        <option value="30">30 s</option>
+        <option value="60" selected>1 min</option>
+        <option value="300">5 min</option>
+        <option value="900">15 min</option>
+      </select>
+      <button type="submit" class="warn">Enviar para a TV</button>
+      <button type="button" id="btnAvisoLimpar">Tirar da TV</button>
+    </div>
+    <p style="margin:8px 0 0;font-size:13px;color:var(--mut)">
+      O rodapé da TV mostra o nome de quem está logado: <b id="avQuem">—</b>.
+      <span id="avContador"></span>
+    </p>
+    <p id="avStatus" style="margin:4px 0 0;font-size:13px;color:var(--mut)">Nenhum aviso no ar.</p>
+  </form>
+
   <!-- Cadastro direto na Fila 2 (motorista novo/esporádico ou com restrição remota) -->
   <form id="formNovoFila2" class="card-box form-inline">
     <b>Novo direto na Fila 2:</b>
@@ -123,6 +148,7 @@
       .then(function (d) {
         operador = d && d.usuario ? d.usuario : '';
         $('opNome').textContent = operador || '—';
+        $('avQuem').textContent = operador || '—';
         return operador;
       })
       .catch(function () { return operador; });
@@ -138,6 +164,60 @@
   function normPlaca(v) {
     return String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   }
+
+  // ----- Aviso para a TV -----
+  var avisoTimerPainel = null;
+
+  function nomeTipoAviso(tipo) { return tipo === 'atencao' ? 'ATENÇÃO' : 'AVISO'; }
+
+  function mostrarStatusAviso(d) {
+    var el = $('avStatus');
+    clearTimeout(avisoTimerPainel);
+    if (!d) { el.textContent = 'Nenhum aviso no ar.'; return; }
+    el.textContent = 'No ar na TV: [' + nomeTipoAviso(d.tipo) + '] ' + d.texto + ' — ' + d.operador;
+    avisoTimerPainel = setTimeout(function () { mostrarStatusAviso(null); }, Number(d.restante_ms) || 0);
+  }
+
+  $('avTexto').addEventListener('input', function () {
+    $('avContador').textContent = this.value.length + '/200';
+  });
+
+  $('formAviso').addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (!exigirOp()) return;
+    var texto = $('avTexto').value.trim();
+    if (!texto) return;
+    var botao = e.target.querySelector('button[type=submit]');
+    botao.disabled = true;
+
+    fetch('/api/fila/aviso', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tipo: $('avTipo').value,
+        texto: texto,
+        segundos: Number($('avTempo').value),
+        operador: operador
+      })
+    })
+      .then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); })
+      .then(function (r) {
+        botao.disabled = false;
+        if (r.s !== 200 || r.j.erro) return alert(r.j.erro || 'Não foi possível enviar o aviso.');
+        $('avTexto').value = '';
+        $('avContador').textContent = '';
+        mostrarStatusAviso(r.j);
+      })
+      .catch(function () { botao.disabled = false; alert('Sem conexão com o servidor.'); });
+  });
+
+  $('btnAvisoLimpar').onclick = function () {
+    if (!exigirOp()) return;
+    fetch('/api/fila/aviso', { method: 'DELETE' })
+      .then(function (r) { return r.json(); })
+      .then(function (j) { if (j.erro) alert(j.erro); else mostrarStatusAviso(null); })
+      .catch(function () { alert('Sem conexão com o servidor.'); });
+  };
 
   $('btnOp').onclick = function () { obterOperador(); };
   $('btnPrint').onclick = function () {
@@ -396,6 +476,10 @@
       carregar();
       if (abaAtual === 'auditoria') carregarBloqueios();
     });
+    filaEventSource.addEventListener('aviso', function (event) {
+      try { mostrarStatusAviso(JSON.parse(event.data)); } catch (e) {}
+    });
+    filaEventSource.addEventListener('aviso-limpar', function () { mostrarStatusAviso(null); });
     filaEventSource.onopen = function () {
       carregar();
     };
