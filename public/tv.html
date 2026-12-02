@@ -387,6 +387,7 @@
   <!-- AUDIO -->
   <audio id="som-alerta" src="/msn-wizz-sound.ogg?v=2" preload="auto"></audio>
   <audio id="musica-fundo" src="/Sony Xperia.mp3" loop></audio>
+  <audio id="som-aeroporto" src="/aeroporto.mp3" preload="auto"></audio>
 
   <script>
     var modeMadrugada   = false;
@@ -466,49 +467,54 @@
     }
 
     function tocarAlertaGuiche() {
-      if (!contextoAlerta) {
-        tocarAlertaArquivo();
-        return;
-      }
+  var audio = document.getElementById('som-aeroporto');
 
-      function tocarTons() {
-        try {
-          var sequencia = [{ frequencia: 880, atraso: 0 }, { frequencia: 660, atraso: 0.2 }, { frequencia: 880, atraso: 0.4 }];
-          var agora = contextoAlerta.currentTime + 0.02;
-          sequencia.forEach(function (tom) {
-            var oscilador = contextoAlerta.createOscillator();
-            var volume = contextoAlerta.createGain();
-            var inicio = agora + tom.atraso;
-            oscilador.type = 'sine';
-            oscilador.frequency.setValueAtTime(tom.frequencia, inicio);
-            volume.gain.setValueAtTime(0.0001, inicio);
-            volume.gain.exponentialRampToValueAtTime(0.18, inicio + 0.025);
-            volume.gain.exponentialRampToValueAtTime(0.0001, inicio + 0.16);
-            oscilador.connect(volume);
-            volume.connect(contextoAlerta.destination);
-            oscilador.start(inicio);
-            oscilador.stop(inicio + 0.18);
-          });
-        } catch (erro) {
-          console.warn('Não foi possível gerar o alerta sonoro:', erro);
-          tocarAlertaArquivo();
-        }
-      }
+  if (audio) {
+    audio.currentTime = 0; // Garante que o som comece do zero se houver chamadas seguidas
+    var promessa = audio.play();
 
-      if (contextoAlerta.state === 'suspended') {
-        var retomada = contextoAlerta.resume();
-        if (retomada && typeof retomada.then === 'function') {
-          retomada.then(tocarTons).catch(function (erro) {
-            console.warn('Não foi possível retomar o áudio da TV:', erro);
-            tocarAlertaArquivo();
-          });
-        } else {
-          tocarTons();
-        }
-      } else {
-        tocarTons();
-      }
+    if (promessa !== undefined) {
+      promessa.catch(function (erro) {
+        console.warn('A TV não conseguiu tocar o aeroporto.mp3, usando bipe de reserva:', erro);
+        tocarBipeReserva(); // Aciona o som sintetizado caso a TV rejeite o MP3
+      });
     }
+  } else {
+    tocarBipeReserva();
+  }
+}
+
+// Plano B garantido para qualquer TV (Web Audio API)
+function tocarBipeReserva() {
+  if (!contextoAlerta) return;
+  try {
+    if (contextoAlerta.state === 'suspended') {
+      contextoAlerta.resume();
+    }
+    var sequencia = [
+      { frequencia: 880, atraso: 0, duracao: 0.4 },
+      { frequencia: 660, atraso: 0.35, duracao: 0.6 }
+    ];
+    var agora = contextoAlerta.currentTime + 0.02;
+    sequencia.forEach(function (tom) {
+      var osc = contextoAlerta.createOscillator();
+      var gain = contextoAlerta.createGain();
+      var inicio = agora + tom.atraso;
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(tom.frequencia, inicio);
+      gain.gain.setValueAtTime(0.0001, inicio);
+      gain.gain.exponentialRampToValueAtTime(0.35, inicio + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.0001, inicio + tom.duracao);
+      osc.connect(gain);
+      gain.connect(contextoAlerta.destination);
+      osc.start(inicio);
+      osc.stop(inicio + tom.duracao + 0.05);
+    });
+  } catch (e) {
+    console.warn('Falha também no bipe de reserva:', e);
+  }
+}
+     
 
     function mostrarChamadaGuiche(chamada) {
       var id = Number(chamada.id);
