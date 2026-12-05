@@ -4,6 +4,8 @@
 //   require('./fila-routes')(app, pool);
 //
 // Variáveis de ambiente (Railway):
+//   VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT (mailto:...)  notificações push
+//                     (sem elas, ou sem o pacote web-push, o push fica desligado)
 //   FILA_MONITOR_KEY  chave da TV da portaria (obrigatória)
 //   FILA_ADMIN_KEY    chave da faturista/operadores (obrigatória)
 //   FILA_CD_LAT       latitude do CD  (sem LAT e LNG a trava de localização fica desligada)
@@ -21,6 +23,13 @@
 
 const crypto = require('crypto');
 const express = require('express');
+
+let webpush = null;
+try {
+  webpush = require('web-push');
+} catch (e) {
+  console.warn('[fila] Pacote web-push não instalado: notificações push DESLIGADAS.');
+}
 
 const TZ = 'America/Sao_Paulo';
 const RE_PLACA = /^[A-Z]{3}[0-9][A-Z0-9][0-9]{2}$/; // antiga (ABC1234) e Mercosul (ABC1D23)
@@ -102,6 +111,29 @@ function exigirPresenca(loc) {
   }
 }
 
+const VAPID_PUBLICA = process.env.VAPID_PUBLIC_KEY || '';
+let pushAtivo = false;
+if (webpush && VAPID_PUBLICA && process.env.VAPID_PRIVATE_KEY) {
+  try {
+    webpush.setVapidDetails(process.env.VAPID_SUBJECT || '', VAPID_PUBLICA, process.env.VAPID_PRIVATE_KEY);
+    pushAtivo = true;
+  } catch (e) {
+    console.warn('[fila] Chaves VAPID inválidas, push DESLIGADO:', e.message);
+  }
+}
+
+// Só aceita endereços dos serviços de push dos navegadores
+const HOSTS_PUSH = ['fcm.googleapis.com', '.push.apple.com', '.push.services.mozilla.com', '.notify.windows.com'];
+function endpointValido(v) {
+  try {
+    const u = new URL(String(v));
+    return u.protocol === 'https:' && String(v).length <= 1000 &&
+      HOSTS_PUSH.some((h) => (h.startsWith('.') ? u.hostname.endsWith(h) : u.hostname === h));
+  } catch (e) {
+    return false;
+  }
+}
+
 const ORDEM_F1 = 'registrado_em, id';
 const ORDEM_F2 = 'COALESCE(liberado_guiche_em, registrado_em), id';
 
@@ -142,6 +174,46 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         client.res.end();
       }
     }
+  }
+
+  // ---------- NOTIFICAÇÕES PUSH (celular bloqueado ou app fechado) ----------
+  async function enviarPush(inscricoes, dados, ttl) {
+    await Promise.all(inscricoes.map(async (i) => {
+      try {
+        await webpush.sendNotification(
+          { endpoint: i.endpoint, keys: { p256dh: i.p256dh, auth: i.auth } },
+          JSON.stringify(dados),
+          { TTL: ttl, urgency: 'high', timeout: 10000 }
+        );
+      } catch (e) {
+        if (e.statusCode === 404 || e.statusCode === 410) { // inscrição que não existe mais
+          await pool.query(`DELETE FROM fila_push WHERE endpoint = $1`, [i.endpoint]);
+        } else {
+          console.warn('[fila] push falhou:', e.statusCode || e.message);
+        }
+      }
+    }));
+  }
+
+  // Disparos em segundo plano: uma falha no push nunca atrapalha a faturista
+  function pushDaPlaca(placa, dados) {
+    if (!pushAtivo) return;
+    pool.query(`SELECT endpoint, p256dh, auth FROM fila_push WHERE placa = $1`, [placa])
+      .then((r) => enviarPush(r.rows, dados, 600))
+      .catch((e) => console.error('fila push chamada', e));
+  }
+
+  // Aviso: só para quem está aguardando ou carregando
+  function pushDoAviso(dados, ttl) {
+    if (!pushAtivo) return;
+    pool.query(
+      `SELECT p.endpoint, p.p256dh, p.auth FROM fila_push p
+        WHERE EXISTS (SELECT 1 FROM fila_motoristas f
+                       WHERE f.placa = p.placa AND f.status = ANY($1::text[]))`,
+      [[...ESPERA, 'carregando']]
+    )
+      .then((r) => enviarPush(r.rows, dados, ttl))
+      .catch((e) => console.error('fila push aviso', e));
   }
 
   // ---------- AVISOS PARA A TV (escritos pela expedição) ----------
@@ -242,6 +314,17 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         ate TIMESTAMPTZ NOT NULL,
         motivo TEXT,
         criado_por VARCHAR(60),
+        criado_em TIMESTAMPTZ NOT NULL DEFAULT now()
+      )
+    `);
+
+    // Celulares que aceitaram receber notificações
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS fila_push (
+        endpoint TEXT PRIMARY KEY,
+        placa VARCHAR(8) NOT NULL,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
         criado_em TIMESTAMPTZ NOT NULL DEFAULT now()
       )
     `);
@@ -603,6 +686,63 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     });
   });
 
+  router.get('/push/chave', (req, res) => {
+    res.json({ chave: pushAtivo ? VAPID_PUBLICA : null });
+  });
+
+  router.post('/push/inscrever', async (req, res) => {
+    const b = req.body || {};
+    const placa = normPlaca(b.placa);
+    const s = b.inscricao || {};
+    const k = s.keys || {};
+    const chaveOk = (v) => typeof v === 'string' && /^[A-Za-z0-9_+/=-]{10,200}$/.test(v);
+    if (!pushAtivo) {
+      return res.status(503).json({ erro: 'Notificações indisponíveis no momento.' });
+    }
+    if (!RE_PLACA.test(placa) || !endpointValido(s.endpoint) || !chaveOk(k.p256dh) || !chaveOk(k.auth)) {
+      return res.status(400).json({ erro: 'Inscrição inválida.' });
+    }
+    try {
+      await assegurarBanco();
+      const aberto = await pool.query(
+        `SELECT 1 FROM fila_motoristas WHERE placa = $1 AND status = ANY($2::text[]) LIMIT 1`,
+        [placa, ABERTOS]
+      );
+      if (!aberto.rowCount) {
+        return res.status(409).json({ erro: 'Entre na fila antes de ativar as notificações.' });
+      }
+      await pool.query(
+        `INSERT INTO fila_push (endpoint, placa, p256dh, auth) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (endpoint) DO UPDATE
+            SET placa = EXCLUDED.placa, p256dh = EXCLUDED.p256dh, auth = EXCLUDED.auth, criado_em = now()`,
+        [s.endpoint, placa, k.p256dh, k.auth]
+      );
+      // no máximo 3 aparelhos por placa
+      await pool.query(
+        `DELETE FROM fila_push WHERE placa = $1 AND endpoint NOT IN
+           (SELECT endpoint FROM fila_push WHERE placa = $1 ORDER BY criado_em DESC LIMIT 3)`,
+        [placa]
+      );
+      res.json({ ok: true });
+    } catch (e) {
+      responderErro(res, e, 'fila push inscrever');
+    }
+  });
+
+  router.post('/push/cancelar', async (req, res) => {
+    const endpoint = req.body && req.body.endpoint;
+    if (!endpointValido(endpoint)) {
+      return res.status(400).json({ erro: 'Inscrição inválida.' });
+    }
+    try {
+      await assegurarBanco();
+      await pool.query(`DELETE FROM fila_push WHERE endpoint = $1`, [endpoint]);
+      res.json({ ok: true });
+    } catch (e) {
+      responderErro(res, e, 'fila push cancelar');
+    }
+  });
+
   router.get('/meu-status', async (req, res) => {
     try {
       const placa = normPlaca(req.query.placa);
@@ -685,6 +825,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
           ]
         );
         await logar(client, ins.rows[0].id, null, 'fila_1', 'Entrada pelo PWA', 'motorista');
+        await client.query(`DELETE FROM fila_push WHERE placa = $1`, [placa]);
       });
 
       broadcastFilaUpdate('entrar-fob', placa);
@@ -1108,6 +1249,19 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       await client.query('COMMIT');
       const placaAtual = atual.rows[0].placa || null;
       if (placaAtual) {
+        if (novo === 'chamado_guiche') {
+          pushDaPlaca(normPlaca(placaAtual), {
+            titulo: 'Compareça à expedição',
+            corpo: `Chamada ${chamadas} de 3 no guichê. Placa ${normPlaca(placaAtual)}.`,
+            tag: 'fila-chamada'
+          });
+        } else if (novo === 'chamado_carga') {
+          pushDaPlaca(normPlaca(placaAtual), {
+            titulo: 'Sua vez de carregar',
+            corpo: `Dirija-se à área de carregamento. Placa ${normPlaca(placaAtual)}.`,
+            tag: 'fila-chamada'
+          });
+        }
         broadcastFilaUpdate('status', placaAtual);
         if (novo === 'chamado_guiche' || novo === 'chamado_carga') {
           broadcastChamada(novo === 'chamado_carga' ? 'carga-call' : 'guiche-call', {
@@ -1166,6 +1320,11 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     console.log(`[fila] aviso TV (${tipo}) por ${op}: ${texto}`);
     const dados = avisoPublico(aviso);
     broadcastAviso('aviso', dados);
+    pushDoAviso({
+      titulo: tipo === 'atencao' ? 'ATENÇÃO — Expedição' : 'Aviso da expedição',
+      corpo: texto,
+      tag: 'fila-aviso'
+    }, seg);
     res.json({ ok: true, ...dados });
   });
 
