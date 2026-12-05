@@ -721,15 +721,31 @@
     }
   });
 
-  function obterLocalizacao() {
+  function lerPosicao(opcoes) {
     return new Promise(function (ok, falhou) {
-      if (!navigator.geolocation) return falhou();
-      navigator.geolocation.getCurrentPosition(
-        function (pos) { ok(pos.coords); },
-        falhou,
-        { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
-      );
+      if (!navigator.geolocation) return falhou({ code: 0 });
+      navigator.geolocation.getCurrentPosition(function (pos) { ok(pos.coords); }, falhou, opcoes);
     });
+  }
+
+  // Tenta o GPS; se não responder a tempo, aceita a posição por rede/Wi-Fi
+  // (o servidor continua recusando leitura imprecisa)
+  function obterLocalizacao() {
+    return lerPosicao({ enableHighAccuracy: true, timeout: 20000, maximumAge: 0 }).catch(function (e) {
+      if (e.code !== 2 && e.code !== 3) throw e;
+      return lerPosicao({ enableHighAccuracy: false, timeout: 15000, maximumAge: 60000 });
+    });
+  }
+
+  function explicarFalhaLocalizacao(e) {
+    var motivos = {
+      0: 'Este navegador não oferece localização. Abra a página no Chrome ou no Safari.',
+      1: 'A localização está BLOQUEADA para este site ou para o navegador. Libere nas configurações e tente de novo.',
+      2: 'O celular não conseguiu descobrir a posição. Ligue a Localização (GPS) e tente de novo.',
+      3: 'A localização demorou demais. Vá para área aberta e tente de novo.'
+    };
+    var code = e && motivos[e.code] ? e.code : 2;
+    return 'As primeiras posições da fila só podem ser registradas no CD. ' + motivos[code] + ' (código ' + code + ')';
   }
 
   // Submit: Entrar na Fila 1 (somente se status for Vazio)
@@ -763,7 +779,10 @@
         dados.lng = loc.longitude;
         dados.precisao = loc.accuracy;
         return apiPost('/api/fila/entrar-fob', dados);
-      }, function () { return r; });
+      }, function (e) {
+        r.j.erro = explicarFalhaLocalizacao(e);
+        return r;
+      });
     }).then(function (r) {
       btn.disabled = false;
       btn.textContent = 'Entrar na fila do guichê';
