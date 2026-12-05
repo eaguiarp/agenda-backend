@@ -5,6 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#153b63">
 <title>Fila de motoristas — FOB</title>
+<link rel="manifest" href="/fila-manifest.json">
+<link rel="apple-touch-icon" href="/fila-icone-192.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Fila FOB">
 <style>
   :root {
     color-scheme: light;
@@ -203,6 +208,9 @@
   .msg.ok { border-color: #cce9da; background: var(--ok-soft); color: #176b4c; font-weight: 650; }
 
   .hidden { display: none !important; }
+  #btnSom { margin: 0 0 14px; }
+  #avisoExp { margin: 0 0 14px; white-space: pre-line; overflow-wrap: anywhere; }
+  #avisoExp.atencao { border-color: #e08a3c; border-left-color: #d35400; }
   .ok-title, .warn-title, .pri-title {
     display: flex;
     align-items: center;
@@ -314,6 +322,10 @@
   <h1>Fila de motoristas</h1>
   <p class="sub">Carregamento FOB — CD Itaboraí</p>
 
+  <div id="avisoExp" class="chamada-alerta hidden" role="alert"></div>
+  <button type="button" id="btnSom" class="btn-warn hidden">🔔 Ativar som das chamadas</button>
+  <audio id="player" src="/aeroporto.mp3" preload="auto"></audio>
+
   <!-- 0. CARREGANDO -->
   <div id="carregando" class="card">Consultando situação da placa…</div>
 
@@ -413,7 +425,63 @@
 
   function mostrar(id) {
     TELAS.forEach(function (x) { $(x).classList.toggle('hidden', x !== id); });
+    atualizarBotaoSom();
   }
+
+  // ---------- SOM E AVISOS ----------
+  var SONS = { guiche: '/aeroporto.mp3', carga: '/metro.mp3', aviso: '/msn-nudges.mp3' };
+  var somLiberado = false;
+  var avisoTimer = null;
+  var ultimoAvisoId = null;
+
+  function atualizarBotaoSom() {
+    var naFila = !$('telaFila1').classList.contains('hidden') || !$('telaFila2').classList.contains('hidden');
+    $('btnSom').classList.toggle('hidden', somLiberado || !naFila);
+  }
+
+  function tocar(tipo, mudo) {
+    var player = $('player');
+    player.pause();
+    player.muted = !!mudo;
+    player.src = SONS[tipo];
+    var p = player.play();
+    if (!p) return;
+    p.then(function () {
+      somLiberado = true;
+      if (mudo) player.pause();
+      atualizarBotaoSom();
+    }).catch(function (e) {
+      if (e.name === 'AbortError') return;
+      console.warn('Sem som:', SONS[tipo], e.name);
+      if (e.name === 'NotAllowedError') somLiberado = false;
+      atualizarBotaoSom();
+    });
+  }
+
+  function alertar(tipo) {
+    tocar(tipo);
+    alertarCelular();
+  }
+
+  function mostrarAviso(d) {
+    var restante = Number(d.restante_ms);
+    if (!(restante > 0)) return;
+    var box = $('avisoExp');
+    box.textContent = (d.tipo === 'atencao' ? 'ATENÇÃO — Expedição' : 'AVISO — Expedição') + '\n' + String(d.texto || '');
+    box.classList.toggle('atencao', d.tipo === 'atencao');
+    box.classList.remove('hidden');
+    clearTimeout(avisoTimer);
+    avisoTimer = setTimeout(esconderAviso, restante);
+    if (!d.replay && d.id !== ultimoAvisoId) alertar('aviso');
+    ultimoAvisoId = d.id;
+  }
+
+  function esconderAviso() {
+    clearTimeout(avisoTimer);
+    $('avisoExp').classList.add('hidden');
+  }
+
+  $('btnSom').addEventListener('click', function () { tocar('guiche'); });
 
   function erro(t, sub) {
     $('erroTxt').textContent = t;
@@ -458,6 +526,7 @@
       filaEventSource = null;
     }
     filaPlacaMonitorada = '';
+    esconderAviso();
     try { localStorage.removeItem('fila_motorista_perfil'); } catch (e) {}
     $('placa').value = '';
     $('nome').value = '';
@@ -497,7 +566,20 @@
     filaEventSource.addEventListener('fila-update', function () {
       consultarStatusPlaca(filaPlacaMonitorada, true);
     });
+    filaEventSource.addEventListener('guiche-call', function () {
+      alertar('guiche');
+      consultarStatusPlaca(filaPlacaMonitorada, true);
+    });
+    filaEventSource.addEventListener('carga-call', function () {
+      alertar('carga');
+      consultarStatusPlaca(filaPlacaMonitorada, true);
+    });
+    filaEventSource.addEventListener('aviso', function (event) {
+      try { mostrarAviso(JSON.parse(event.data)); } catch (e) {}
+    });
+    filaEventSource.addEventListener('aviso-limpar', esconderAviso);
     filaEventSource.onopen = function () {
+      esconderAviso(); // se ainda houver aviso no ar, o servidor reenvia
       consultarStatusPlaca(filaPlacaMonitorada, true);
     };
   }
@@ -639,6 +721,17 @@
     }
   });
 
+  function obterLocalizacao() {
+    return new Promise(function (ok, falhou) {
+      if (!navigator.geolocation) return falhou();
+      navigator.geolocation.getCurrentPosition(
+        function (pos) { ok(pos.coords); },
+        falhou,
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+      );
+    });
+  }
+
   // Submit: Entrar na Fila 1 (somente se status for Vazio)
   $('form').addEventListener('submit', function (e) {
     e.preventDefault();
@@ -658,11 +751,19 @@
       btn.textContent = 'Entrar na fila do guichê';
     }
 
-    apiPost('/api/fila/entrar-fob', {
-      placa: placa,
-      nome: nome,
-      pedido: pedido,
-      device_token: obterDeviceToken()
+    var dados = { placa: placa, nome: nome, pedido: pedido, device_token: obterDeviceToken() };
+    tocar('guiche', true); // o toque em "Entrar" já libera o som, sem tocar nada
+
+    // A localização só é pedida se o servidor exigir presença no CD
+    apiPost('/api/fila/entrar-fob', dados).then(function (r) {
+      if (!(r.status === 403 && r.j.precisa_localizacao)) return r;
+      btn.textContent = 'Verificando localização…';
+      return obterLocalizacao().then(function (loc) {
+        dados.lat = loc.latitude;
+        dados.lng = loc.longitude;
+        dados.precisao = loc.accuracy;
+        return apiPost('/api/fila/entrar-fob', dados);
+      }, function () { return r; });
     }).then(function (r) {
       btn.disabled = false;
       btn.textContent = 'Entrar na fila do guichê';
@@ -746,6 +847,11 @@
         if (r.status === 200) aplicarEstado(r.j);
       });
   });
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/fila-sw.js', { scope: '/fila.html' })
+      .catch(function (e) { console.warn('Service worker não registrado:', e); });
+  }
 
   // Inicialização ao abrir o PWA
   var perfilInicial = lerPerfilSalvo();
