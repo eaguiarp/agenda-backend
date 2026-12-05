@@ -1,1276 +1,1162 @@
-// fila-routes.js — Fila FOB de motoristas (AgendaCD)
-// Modelo em 2 filas (Guichê -> Carregamento). Sem QR Code, geolocalização ou SAP.
-// Uso no server.js (já existente, não precisa mudar):
-//   require('./fila-routes')(app, pool);
-//
-// Variáveis de ambiente (Railway):
-//   FILA_MONITOR_KEY  chave da TV da portaria (obrigatória)
-//   FILA_ADMIN_KEY    chave da faturista/operadores (obrigatória)
-//
-// Estados de um ciclo (coluna status):
-//   fila_1 / chamado_guiche            aguardando atendimento no guichê
-//   fila_2 / chamado_carga / carregando aguardando/em carregamento (TV CARGA)
-//   carregado                          saiu carregado, aguardando "Finalizei a entrega"
-//   entrega_concluida                  ciclo encerrado (motorista volta a "vazio")
-//   ausente / cancelado                ciclo encerrado sem carregar
-// "vazio" não é gravado: é a ausência de ciclo aberto para a placa.
-
-const crypto = require('crypto');
-const express = require('express');
-
-const TZ = 'America/Sao_Paulo';
-const RE_PLACA = /^[A-Z]{3}[0-9][A-Z0-9][0-9]{2}$/; // antiga (ABC1234) e Mercosul (ABC1D23)
-
-const FILA1 = ['fila_1', 'chamado_guiche'];
-const FILA2 = ['fila_2', 'chamado_carga'];
-const FILA2_ATIVOS = [...FILA2, 'carregando'];
-const ESPERA = [...FILA1, ...FILA2];
-const ABERTOS = [...ESPERA, 'carregando', 'carregado'];
-const STATUS_VALIDOS = [...ABERTOS, 'entrega_concluida', 'ausente', 'cancelado'];
-const STATUS_COM_MOTIVO = ['ausente', 'cancelado'];
-
-const cfg = {
-  monitorKey: process.env.FILA_MONITOR_KEY || '',
-  adminKey: process.env.FILA_ADMIN_KEY || '',
-  maxPorIp10min: 15,
-  desfazerSeg: 195, // 3 min + folga de rede
-};
-
-function igual(a, b) {
-  const x = Buffer.from(String(a || ''));
-  const y = Buffer.from(String(b || ''));
-  if (x.length !== y.length || x.length === 0) {
-    return false;
-  }
-  return crypto.timingSafeEqual(x, y);
-}
-
-function ipDe(req) {
-  const xf = req.headers['x-forwarded-for'];
-  const raw = xf ? String(xf).split(',').pop().trim() : req.socket.remoteAddress || '';
-  return raw.slice(0, 64);
-}
-
-const normPlaca = (v) => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-const fmt = (col, f = 'DD/MM HH24:MI') => `to_char(${col} AT TIME ZONE '${TZ}', '${f}')`;
-
-const ORDEM_F1 = 'registrado_em, id';
-const ORDEM_F2 = 'COALESCE(liberado_guiche_em, registrado_em), id';
-
-module.exports = function montarFila(app, pool, verificarAcesso) {
-  const router = express.Router();
-  const filaSseClients = new Set();
-
-  function broadcastFilaUpdate(type, placa) {
-    const placaNormalizada = placa ? normPlaca(placa) : null;
-    const payload = JSON.stringify({
-      type,
-      placa: placaNormalizada,
-      ts: Date.now()
-    });
-    const message = `event: fila-update\ndata: ${payload}\n\n`;
-
-    for (const client of Array.from(filaSseClients)) {
-      if (placaNormalizada && client.placa && client.placa !== placaNormalizada) continue;
-      try {
-        client.res.write(message);
-      } catch (e) {
-        clearInterval(client.heartbeat);
-        filaSseClients.delete(client);
-        client.res.end();
-      }
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>Painel Logístico - CD Itaboraí</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;600;700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Roboto+Condensed:wght@700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #0a0a0a; --surface: #111111; --surface2: #181818;
+      --border: #2a2a2a; --accent: #f0b429; --green: #00e676;
+      --orange: #ff6d00; --blue: #4fc3f7; --muted: #888888;
+      --text: #e0e0e0; --font-display: 'Source Sans 3', sans-serif;
     }
-  }
-
-  function broadcastChamada(evento, chamada) {
-    const message = `event: ${evento}\ndata: ${JSON.stringify(chamada)}\n\n`;
-    for (const client of Array.from(filaSseClients)) {
-      if (client.placa && client.placa !== chamada.placa) continue;
-      try {
-        client.res.write(message);
-      } catch (e) {
-        clearInterval(client.heartbeat);
-        filaSseClients.delete(client);
-        client.res.end();
-      }
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg); color: var(--text); font-family: var(--font-display);
+      height: 100vh; overflow: hidden; display: grid;
+      grid-template-columns: 65% 35%; grid-template-rows: 62% 38%;
+      grid-template-areas: "principal fila" "inferior fila";
     }
-  }
 
-  // ---------- AVISOS PARA A TV (escritos pela expedição) ----------
-  // Um aviso por vez, só em memória (some se o servidor reiniciar) e expira sozinho.
-  const AVISO_TIPOS = ['aviso', 'atencao'];
-  const AVISO_MAX_CARACTERES = 200;
-  let avisoAtual = null; // { id, tipo, texto, operador, fim }
-  let avisoTimer = null;
+    /* --- OVERLAY --- */
+    #overlay-inicio {
+      position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+      background: rgba(0,0,0,0.95); z-index: 10000;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      cursor: pointer; text-align: center;
+    }
+    #overlay-inicio:focus { outline: 3px solid #f0b429; outline-offset: -10px; }
 
-  function avisoPublico(a) {
-    return {
-      id: a.id,
-      tipo: a.tipo,
-      texto: a.texto,
-      operador: a.operador,
-      // tempo restante medido pelo servidor: a TV não depende do próprio relógio
-      restante_ms: Math.max(0, a.fim - Date.now()),
+    /* --- TOPO --- */
+    .topo {
+      position: fixed; top: 0; left: 0; right: 0; height: 52px; padding: 0 36px;
+      display: flex; justify-content: space-between; align-items: center;
+      background: linear-gradient(to bottom, #111, #0a0a0a);
+      border-bottom: 1px solid var(--border); z-index: 10;
+    }
+    .status-conexao { display: flex; align-items: center; gap: 10px; }
+    #ponto-conexao { width: 8px; height: 8px; border-radius: 50%; background: var(--green); transition: background 0.3s; }
+
+    /* --- AREA PRINCIPAL --- */
+    .area-principal {
+      grid-area: principal; padding: 60px 20px 12px;
+      display: flex; flex-direction: column; justify-content: center; align-items: center;
+      border-right: 1px solid var(--border); border-bottom: 1px solid var(--border);
+      position: relative; overflow: hidden;
+    }
+
+    /* --- PLACA MERCOSUL --- */
+    .placa-mercosul {
+      background: white; border-radius: 12px; border: 4px solid #222;
+      box-shadow: 0 10px 40px rgba(0,0,0,0.8); overflow: hidden;
+    }
+    .placa-topo {
+      background: #1a3a8f; color: white; font-size: 1.2rem; font-weight: 700;
+      letter-spacing: 0.3em; text-align: center; padding: 6px 20px;
+      font-family: 'Roboto Condensed', sans-serif;
+    }
+    .placa-numero {
+      color: #111; font-family: 'Roboto Condensed', sans-serif;
+      font-size: 6rem; font-weight: 700; padding: 8px 30px; line-height: 1;
+    }
+
+    /* --- AVISO EPI --- */
+    .aviso-epi {
+      margin-top: 22px; background: #1a1200; border: 1px solid #f0b429;
+      border-radius: 6px; padding: 14px 28px; text-align: center;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .aviso-linha { font-size: 0.85rem; letter-spacing: 0.1em; color: #f0b429; opacity: 0.85; }
+    .aviso-linha.destaque { font-weight: 700; font-size: 1rem; letter-spacing: 0.15em; opacity: 1; }
+
+    /* --- TELA ESPERA (relógio grande) --- */
+    #tela-espera {
+      position: absolute;
+      top: 52px; left: 0; right: 0; bottom: 0;
+      background: var(--bg);
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      z-index: 9;
+      gap: 20px;
+    }
+    #tela-espera.ativo { display: flex; }
+    .espera-relogio {
+      font-family: 'Roboto Condensed', sans-serif;
+      font-size: 11rem;
+      font-weight: 700;
+      color: var(--accent);
+      line-height: 1;
+      letter-spacing: 0.05em;
+    }
+    .espera-clima {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      color: var(--muted);
+      font-size: 2rem;
+    }
+    .espera-clima-temp { font-size: 3rem; font-weight: 700; color: var(--text); }
+    .espera-clima-icone { font-size: 3rem; }
+    .espera-data {
+      font-size: 1rem;
+      letter-spacing: 0.2em;
+      color: var(--muted);
+      text-transform: uppercase;
+    }
+
+    /* --- MODO MADRUGADA --- */
+    #tela-madrugada {
+      position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+      background: #000;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      z-index: 5000;
+      gap: 16px;
+    }
+    #tela-madrugada.ativo { display: flex; }
+    .madrugada-relogio {
+      font-family: 'Roboto Condensed', sans-serif;
+      font-size: 14rem;
+      font-weight: 700;
+      color: #1a1a1a;
+      line-height: 1;
+    }
+    .madrugada-info {
+      font-size: 0.75rem;
+      letter-spacing: 0.3em;
+      color: #1a1a1a;
+      text-transform: uppercase;
+    }
+
+    /* --- NOVO DESIGN CLIMA --- */
+    .clima-wrap {
+      width: 100%;
+      max-width: 800px;
+      text-align: center;
+      padding: 20px;
+    }
+    .clima-titulo {
+      font-size: 0.8rem;
+      letter-spacing: 0.3em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 40px;
+    }
+    .clima-display-principal {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 40px;
+      margin-bottom: 30px;
+    }
+    .clima-icone-destaque {
+      font-size: 7rem;
+      filter: drop-shadow(0 0 15px rgba(240, 180, 41, 0.2));
+    }
+    .clima-temp {
+      font-size: 9rem;
+      font-weight: 700;
+      color: var(--accent);
+      line-height: 0.8;
+      font-family: 'Roboto Condensed', sans-serif;
+    }
+    .clima-box-detalhes {
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 25px;
+      display: inline-block;
+      min-width: 400px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+    }
+    .clima-desc {
+      font-size: 2.2rem;
+      color: #fff;
+      font-weight: 600;
+      text-transform: capitalize;
+      margin-bottom: 15px;
+    }
+    .clima-stats {
+      display: flex;
+      justify-content: center;
+      gap: 50px;
+      border-top: 1px solid var(--border);
+      padding-top: 15px;
+    }
+    .clima-stat-item { min-width: 100px; }
+    .clima-stat-label { font-size: 0.7rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.1em; }
+    .clima-stat-valor { font-size: 1.3rem; color: var(--accent); font-weight: 700; }
+
+    /* --- FILA --- */
+    .area-fila {
+      grid-area: fila; background: var(--surface);
+      padding-top: 64px; display: flex; flex-direction: column;
+    }
+    .fila-colunas {
+      display: grid; grid-template-columns: 1fr 1fr;
+      flex: 1; border-top: 1px solid var(--border); overflow: hidden;
+    }
+    .fila-secao {
+      padding: 15px; border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; overflow-y: auto;
+    }
+    .fila-secao-titulo {
+      font-size: 0.7rem; font-weight: 700; letter-spacing: 0.15em;
+      text-transform: uppercase; margin-bottom: 10px;
+      padding-bottom: 8px; border-bottom: 1px solid var(--border);
+    }
+    .item-fila {
+      background: var(--surface2); padding: 10px 12px; margin-bottom: 8px;
+      border-radius: 4px; border: 1px solid var(--border); border-left: 3px solid var(--border);
+    }
+    .item-fila.tipo-descarga { border-left-color: #ff6d00; }
+    .item-fila.tipo-carga    { border-left-color: #4fc3f7; }
+    .item-fila.primeiro      { background: #1a1200; border-left-color: #f0b429; }
+    .fila-linha-topo { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; }
+    .placa-fila      { font-size: 1.35rem; color: #fff; font-weight: 700; }
+    .hora-fila       { color: #f0b429; font-weight: 700; font-size: 0.9rem; text-align: right; }
+    .hora-fila-carga { color: #4fc3f7; font-weight: 700; font-size: 0.9rem; text-align: right; }
+
+    /* --- BADGES GERAIS --- */
+    .label { font-size: 0.65rem; letter-spacing: 0.15em; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
+    .badge { font-size: 0.6rem; font-weight: 700; padding: 2px 6px; border-radius: 2px; letter-spacing: 0.08em; }
+    .badge-descarregando { background: #ff6d00; color: #000; }
+    .badge-carregando    { background: #4fc3f7; color: #000; }
+    .badge-finalizado    { background: #00e676; color: #000; }
+    .badge-chamada       { background: #f0b429; color: #000; }
+
+    /* --- BADGES PRODUTO --- */
+    .badge-produto {
+      display: inline-block; font-size: 0.65rem; font-weight: 700;
+      padding: 2px 8px; border-radius: 2px; letter-spacing: 0.08em;
+      margin-right: 3px; text-transform: uppercase;
+    }
+    .badge-cpiii { background-color: #800080; color: white; }
+    .badge-cpii  { background-color: #AA0000; color: white; }
+    .badge-cpv   { background-color: #C62828; color: white; }
+    .badge-maua  { background-color: #117701; color: white; }
+    .badge-m25   { background-color: #2FB201; color: black; }
+    .badge-geral { background-color: #444;    color: #ccc;  }
+
+    /* --- INFERIOR --- */
+    .area-inferior-grid {
+      grid-area: inferior; display: grid; grid-template-columns: 1fr 1fr;
+      border-right: 1px solid var(--border);
+    }
+    .box-aviso-fob {
+      position: relative; min-width: 0; min-height: 0; overflow: hidden;
+      padding: 16px 20px; border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; justify-content: center; gap: 8px;
+      background: var(--surface);
+    }
+    .aviso-fob-titulo { font-size: 1.15rem; font-weight: 700; color: var(--blue); }
+    .aviso-fob-texto  { font-size: 0.95rem; color: #ccc; line-height: 1.35; }
+    .box-status  { padding: 20px; background: #0d1a0f; overflow-y: auto; }
+
+    #aviso-chamada-guiche {
+      position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 2;
+      display: none; align-items: center; justify-content: center;
+      min-width: 0; min-height: 0; padding: 1vw; padding: clamp(6px, 1vw, 14px);
+      background: rgba(0, 0, 0, 0.96); text-align: center;
+    }
+    #aviso-chamada-guiche.ativo { display: flex; }
+    .chamada-guiche-card {
+      width: 100%; height: 100%; min-width: 0; min-height: 0;
+      display: flex; flex-direction: column; justify-content: center; gap: 0.6vh; gap: clamp(2px, 0.6vh, 8px);
+      padding: 1.2vw; padding: clamp(8px, 1.2vw, 18px); overflow: hidden;
+      border: 2px solid #f0b429; border-radius: 10px;
+      background: #18130a; box-shadow: 0 0 24px rgba(240, 180, 41, 0.2);
+    }
+    .chamada-guiche-titulo {
+      color: #f0b429; font-size: 1.5vw; font-size: clamp(0.75rem, 1.5vw, 1.3rem);
+      font-weight: 700; letter-spacing: 0.08em;
+    }
+    .chamada-guiche-nome {
+      max-width: 100%; overflow: hidden; color: #ddd;
+      font-size: 1.5vw; font-size: clamp(0.75rem, 1.5vw, 1.25rem); text-overflow: ellipsis; white-space: nowrap;
+    }
+    .chamada-guiche-placa {
+      max-width: 100%; overflow: hidden; color: #fff; font-family: 'Roboto Condensed', sans-serif;
+      font-size: 3.8vw; font-size: clamp(1.5rem, 3.8vw, 3.2rem); font-weight: 700;
+      letter-spacing: 0.25vw; letter-spacing: clamp(0.04em, 0.25vw, 0.1em); line-height: 1; text-overflow: ellipsis;
+    }
+    .chamada-guiche-instrucao { color: #fff; font-size: 1.5vw; font-size: clamp(0.7rem, 1.5vw, 1.2rem); font-weight: 700; }
+    .chamada-guiche-detalhe { color: #f0b429; font-size: 1.1vw; font-size: clamp(0.65rem, 1.1vw, 0.95rem); }
+    .chamada-guiche-operador { color: #999; font-size: 0.9vw; font-size: clamp(0.6rem, 0.9vw, 0.8rem); }
+
+    /* --- AVISO DA EXPEDIÇÃO (texto escrito pelo painel de gestão) --- */
+    #aviso-tv {
+      position: fixed; top: 52px; left: 0; width: 65vw; height: calc(62vh - 52px);
+      z-index: 6000; display: none; flex-direction: column;
+      align-items: center; justify-content: center; text-align: center;
+      padding: 2vh 3vw; background: #0a0a0a; border: 6px solid #f0b429;
+    }
+    #aviso-tv.ativo { display: flex; }
+    #aviso-tv.atencao { background: #1a0d00; border-color: #ff6d00; }
+    .aviso-tv-rotulo {
+      font-family: 'Roboto Condensed', sans-serif; font-weight: 700;
+      font-size: 3vw; letter-spacing: 0.3em; padding: 0.4vh 2vw;
+      border-radius: 6px; background: #f0b429; color: #000; margin-bottom: 2.5vh;
+    }
+    #aviso-tv.atencao .aviso-tv-rotulo { background: #ff6d00; }
+    .aviso-tv-texto {
+      color: #fff; font-weight: 700; line-height: 1.2;
+      max-width: 100%; max-height: 100%; overflow: hidden; word-wrap: break-word;
+    }
+    .aviso-tv-rodape {
+      margin-top: 2.5vh; color: #bbb; font-size: 1.5vw; letter-spacing: 0.08em;
+    }
+
+    /* --- SCROLLBAR --- */
+    ::-webkit-scrollbar { width: 3px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #2a2a2a; border-radius: 2px; }
+  </style>
+</head>
+<body>
+
+  <!-- OVERLAY INICIO -->
+  <div id="overlay-inicio" role="button" tabindex="0" onclick="iniciarPainel()">
+    <div style="border: 2px solid #f0b429; padding: 40px; border-radius: 10px;">
+      <h1 style="color: #f0b429; margin-bottom: 20px; font-family: 'Source Sans 3', sans-serif;">PAINEL LOGÍSTICO</h1>
+      <p style="color: white; font-size: 1.2rem;">Pressione OK no controle remoto ou toque para ativar o áudio</p>
+    </div>
+  </div>
+
+  <!-- AVISO DA EXPEDIÇÃO -->
+  <div id="aviso-tv" role="alert" aria-live="assertive">
+    <div class="aviso-tv-rotulo" id="aviso-tv-rotulo">AVISO</div>
+    <div class="aviso-tv-texto" id="aviso-tv-texto"></div>
+    <div class="aviso-tv-rodape" id="aviso-tv-rodape"></div>
+  </div>
+
+  <!-- MODO MADRUGADA -->
+  <div id="tela-madrugada">
+    <div class="madrugada-relogio" id="madrugada-relogio">00:00</div>
+    <div class="madrugada-info">CD ITABORAÍ — PAINEL EM ESPERA</div>
+  </div>
+
+  <!-- TOPO -->
+  <div class="topo">
+    <div style="color: #f0b429; font-weight: 700; letter-spacing: 0.12em; font-size: 0.95rem;">CD &mdash; ITABORAÍ</div>
+    <div class="status-conexao">
+      <div id="erro-som" style="color:#ff6d00; font-size:0.8rem;"></div>
+      <div id="ponto-conexao"></div>
+      <div id="relogio" style="font-size: 0.95rem; letter-spacing: 0.08em; color: #888;">00:00</div>
+    </div>
+  </div>
+
+  <!-- PRINCIPAL -->
+  <div class="area-principal">
+    <div id="painel-principal" style="display:none;">
+      <div style="font-size: 2rem; color: #555; opacity: 0.5;">Aguardando Chamada...</div>
+    </div>
+
+    <div id="tela-espera">
+      <div class="espera-data" id="espera-data">--</div>
+      <div class="espera-relogio" id="espera-relogio">00:00</div>
+      <div class="espera-clima">
+        <div class="espera-clima-icone" id="espera-icone">🌡️</div>
+        <div class="espera-clima-temp" id="espera-temp">--°</div>
+        <div id="espera-desc" style="font-size:1.2rem; color:var(--muted);">--</div>
+      </div>
+    </div>
+
+    <div id="info-container">
+      <div id="info-conteudo"></div>
+    </div>
+  </div>
+
+  <!-- INFERIOR -->
+  <div class="area-inferior-grid">
+    <div class="box-aviso-fob" id="painel-fob-info">
+      <div class="label">Fila FOB — Carregamento</div>
+      <div class="aviso-fob-titulo">Acompanhe a coluna [⤒] CARGA</div>
+      <div class="aviso-fob-texto">Os veículos aparecem aqui após validação do pedido e checklist no guichê.</div>
+      <div id="aviso-chamada-guiche" role="alert" aria-live="assertive">
+        <div class="chamada-guiche-card">
+          <div class="chamada-guiche-titulo">ATENÇÃO, MOTORISTA</div>
+          <div id="chamada-guiche-nome" class="chamada-guiche-nome"></div>
+          <div id="chamada-guiche-placa" class="chamada-guiche-placa"></div>
+          <div id="chamada-guiche-instrucao" class="chamada-guiche-instrucao">COMPAREÇA À EXPEDIÇÃO</div>
+          <div id="chamada-guiche-detalhe" class="chamada-guiche-detalhe"></div>
+          <div id="chamada-guiche-operador" class="chamada-guiche-operador"></div>
+        </div>
+      </div>
+    </div>
+    <div class="box-status">
+      <div class="label">Status Patio</div>
+      <div id="painel-status"></div>
+    </div>
+  </div>
+
+  <!-- FILA -->
+  <div class="area-fila">
+    <div class="fila-colunas">
+      <div class="fila-secao">
+        <div class="fila-secao-titulo" style="color:#ff6d00;">[⤓] DESCARGA</div>
+        <div id="fila-descarga"></div>
+      </div>
+      <div class="fila-secao">
+        <div class="fila-secao-titulo" style="color:#4fc3f7;">[⤒] CARGA</div>
+        <div id="fila-carga">
+          <div id="fila-carga-agendada"></div>
+          <div id="fila-carga-fob"></div>
+          <div id="fila-carga-vazia"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- AUDIO: um único player; o arquivo é trocado conforme o alerta -->
+  <audio id="player-alerta" src="/aeroporto.mp3" preload="auto"></audio>
+
+  <script>
+    var modeMadrugada   = false;
+    var ultimoChamadoID = null;
+    var ultimaChamadaGuicheId = '';
+    var chamadaGuicheTimer = null;
+    var indiceInfo = 0;
+    var dadosClima = null;
+    var dadosTransito = null;
+    var horaUltimaAtualizacao = '';
+
+    function ehMadrugada() {
+      var h = new Date().getHours();
+      return h >= 0 && h < 6;
+    }
+
+    function verificarMadrugada(chamando) {
+      if (!ehMadrugada()) {
+        if (modeMadrugada) {
+          modeMadrugada = false;
+          document.getElementById('tela-madrugada').className = '';
+        }
+        return false;
+      }
+
+      if (chamando) {
+        document.getElementById('tela-madrugada').className = '';
+        modeMadrugada = false;
+        return false;
+      }
+
+      if (!modeMadrugada) {
+        modeMadrugada = true;
+        document.getElementById('tela-espera').className = '';
+        document.getElementById('tela-madrugada').className = 'ativo';
+      }
+      return true;
+    }
+
+    var API_URL = 'https://agenda-backend-production-5b72.up.railway.app/agendamentos';
+    var FILA_BASE = 'https://agenda-backend-production-5b72.up.railway.app/api/fila';
+
+    var qtdCargaAgendadaTV = -1;
+    var qtdFilaFobTV       = -1;
+    var filaTvIniciada     = false;
+
+    // ---------- SONS (somente MP3 da pasta public) ----------
+    var SONS = {
+      guiche: '/aeroporto.mp3',   // faturista chama no guichê
+      carga:  '/metro.mp3',       // chamada de transferência / Fila 2
+      aviso:  '/msn-nudges.mp3'   // aviso escrito pela faturista
     };
-  }
 
-  // Só quem não filtra por placa (TV e painel de gestão) recebe; o PWA do motorista não.
-  function broadcastAviso(evento, dados) {
-    const message = `event: ${evento}\ndata: ${JSON.stringify(dados)}\n\n`;
-    for (const client of Array.from(filaSseClients)) {
-      if (client.placa) continue;
+    function mostrarErroSom(texto) {
+      document.getElementById('erro-som').textContent = texto;
+    }
+
+    function tocarSom(tipo) {
+      var arquivo = SONS[tipo];
+      var player = document.getElementById('player-alerta');
+      var falhou = function (erro) {
+        if (erro && erro.name === 'AbortError') return; // interrompido por um alerta mais novo
+        mostrarErroSom('SEM SOM: ' + arquivo + (erro && erro.name ? ' (' + erro.name + ')' : ''));
+      };
       try {
-        client.res.write(message);
-      } catch (e) {
-        clearInterval(client.heartbeat);
-        filaSseClients.delete(client);
-        client.res.end();
+        player.pause();
+        // recarrega sempre: TVs antigas nem sempre tocam de novo um áudio já terminado
+        player.src = arquivo;
+        player.load();
+        var promessa = player.play();
+        if (promessa && typeof promessa.then === 'function') {
+          promessa.then(function () { mostrarErroSom(''); }, falhou);
+        }
+      } catch (erro) {
+        falhou(erro);
       }
     }
-  }
 
-  router.use(express.json({ limit: '10kb' }));
-  router.use((req, res, next) => {
-    res.set('Cache-Control', 'no-store');
-    next();
-  });
+    // destino: 'guiche' ou 'carga'
+    function mostrarChamada(chamada, destino) {
+      var id = Number(chamada.id);
+      var chamadas = Number(chamada.chamadas_guiche);
+      var placa = String(chamada.placa || '').trim();
+      var carga = destino === 'carga';
+      if (!isFinite(id) || !placa || (!carga && !(chamadas >= 1 && chamadas <= 3))) return;
 
-  // ---------- ESTRUTURA DO BANCO ----------
+      // na carga a mesma placa pode ser chamada de novo, por isso a chave usa o horário
+      var chave = carga ? 'carga:' + id + ':' + chamada.ts : id + ':' + chamadas;
+      if (chave === ultimaChamadaGuicheId) return;
+      ultimaChamadaGuicheId = chave;
 
-  async function garantirEstrutura() {
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS fila_motoristas (
-        id SERIAL PRIMARY KEY,
-        data_fila DATE NOT NULL,
-        placa VARCHAR(8) NOT NULL,
-        nome VARCHAR(40) NOT NULL,
-        registrado_em TIMESTAMPTZ NOT NULL DEFAULT now(),
-        ip VARCHAR(64),
-        user_agent TEXT,
-        lat NUMERIC,
-        lng NUMERIC,
-        status VARCHAR(24) NOT NULL DEFAULT 'fila_1',
-        status_alterado_em TIMESTAMPTZ,
-        status_alterado_por VARCHAR(60),
-        motivo TEXT
-      )
-    `);
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS fila_log (
-        id SERIAL PRIMARY KEY,
-        fila_id INTEGER NOT NULL REFERENCES fila_motoristas(id),
-        status_anterior VARCHAR(24),
-        status_novo VARCHAR(24) NOT NULL,
-        motivo TEXT,
-        operador VARCHAR(60),
-        em TIMESTAMPTZ NOT NULL DEFAULT now()
-      )
-    `);
-    // status passa a caber 'entrega_concluida' (17 caracteres)
-    await pool.query(`ALTER TABLE fila_motoristas ALTER COLUMN status TYPE VARCHAR(24)`);
-    await pool.query(`ALTER TABLE fila_motoristas ALTER COLUMN status SET DEFAULT 'fila_1'`);
-    await pool.query(`ALTER TABLE fila_log ALTER COLUMN status_anterior TYPE VARCHAR(24)`);
-    await pool.query(`ALTER TABLE fila_log ALTER COLUMN status_novo TYPE VARCHAR(24)`);
+      // idade da chamada medida pelo servidor (não depende do relógio da TV)
+      var idade = Number(chamada.idade_ms) || 0;
+      var duracao = Math.max(0, 15000 - idade);
+      if (!duracao) return;
 
-    await pool.query(`
-      ALTER TABLE fila_motoristas
-        ADD COLUMN IF NOT EXISTS pedido varchar(30),
-        ADD COLUMN IF NOT EXISTS device_token varchar(80),
-        ADD COLUMN IF NOT EXISTS produto text,
-        ADD COLUMN IF NOT EXISTS transportadora text,
-        ADD COLUMN IF NOT EXISTS nota_fiscal text,
-        ADD COLUMN IF NOT EXISTS quantidade text,
-        ADD COLUMN IF NOT EXISTS chamadas_guiche int NOT NULL DEFAULT 0,
-        ADD COLUMN IF NOT EXISTS liberado_guiche_em timestamptz,
-        ADD COLUMN IF NOT EXISTS carregado_em timestamptz,
-        ADD COLUMN IF NOT EXISTS entrega_concluida_em timestamptz,
-        ADD COLUMN IF NOT EXISTS duracao_minutos int,
-        ADD COLUMN IF NOT EXISTS alerta_tempo varchar(10)
-    `);
+      document.getElementById('chamada-guiche-nome').textContent = String(chamada.nome || 'Motorista');
+      document.getElementById('chamada-guiche-placa').textContent = placa;
+      document.getElementById('chamada-guiche-instrucao').textContent =
+        carga ? 'DIRIJA-SE AO CARREGAMENTO' : 'COMPAREÇA À EXPEDIÇÃO';
+      document.getElementById('chamada-guiche-detalhe').textContent =
+        carga ? 'Fila 2' : 'Chamada ' + chamadas + ' de 3';
+      document.getElementById('chamada-guiche-operador').textContent =
+        'Operador: ' + String(chamada.operador || 'Expedição');
+      document.getElementById('aviso-chamada-guiche').classList.add('ativo');
 
-    // Bloqueio de acesso remoto é por PLACA (vale mesmo sem ciclo aberto)
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS fila_bloqueios (
-        placa VARCHAR(8) PRIMARY KEY,
-        ate TIMESTAMPTZ NOT NULL,
-        motivo TEXT,
-        criado_por VARCHAR(60),
-        criado_em TIMESTAMPTZ NOT NULL DEFAULT now()
-      )
-    `);
+      if (chamadaGuicheTimer) clearTimeout(chamadaGuicheTimer);
+      chamadaGuicheTimer = setTimeout(function () {
+        document.getElementById('aviso-chamada-guiche').classList.remove('ativo');
+      }, duracao);
 
-    await pool.query(`CREATE INDEX IF NOT EXISTS idx_fila_placa_status ON fila_motoristas (placa, status)`);
+      if (!chamada.replay) tocarSom(destino);
+    }
 
-    // Remove índice/constraint único diário antigo (permite vários ciclos por dia)
-    await pool.query(`
-      ALTER TABLE fila_motoristas
-        DROP CONSTRAINT IF EXISTS fila_motoristas_data_fila_placa_key
-    `);
-    await pool.query(`
-      DO $$
-      DECLARE r record;
-      BEGIN
-        FOR r IN (
-          SELECT indexname
-          FROM pg_indexes
-          WHERE tablename = 'fila_motoristas'
-            AND indexdef ILIKE '%UNIQUE%'
-            AND indexdef ILIKE '%placa%'
-            AND indexdef ILIKE '%data_fila%'
-        ) LOOP
-          EXECUTE format('DROP INDEX IF EXISTS %I', r.indexname);
-        END LOOP;
-      END $$;
-    `);
+    // ---------- AVISO DA EXPEDIÇÃO ----------
+    var avisoTV = null;            // { tipo, texto, operador, fimLocal }
+    var chamandoAgoraTV = false;   // chamada de placa tem prioridade sobre o aviso
 
-    // Migra status do modelo antigo (roda sem efeito quando não há linhas antigas)
-    await pool.query(`
-      UPDATE fila_motoristas
-         SET status = CASE status
-               WHEN 'aguardando' THEN 'fila_1'
-               WHEN 'chamado'    THEN 'chamado_guiche'
-               WHEN 'finalizado' THEN 'entrega_concluida'
-             END
-       WHERE status IN ('aguardando', 'chamado', 'finalizado')
-    `);
-  }
+    function mostrarAvisoTV(dados) {
+      var restante = Number(dados.restante_ms);
+      if (!(restante > 0)) return;
+      var antes = avisoTV && avisoTV.id === dados.id;
+      avisoTV = {
+        id: dados.id,
+        tipo: dados.tipo === 'atencao' ? 'atencao' : 'aviso',
+        texto: String(dados.texto || ''),
+        operador: String(dados.operador || ''),
+        // contado no relógio da própria TV a partir do tempo restante informado pelo servidor
+        fimLocal: Date.now() + restante
+      };
+      desenharAvisoTV();
+      if (!dados.replay && !antes) tocarSom('aviso');
+    }
 
-  let estruturaPronta = null;
-  function assegurarBanco() {
-    if (!estruturaPronta) {
-      estruturaPronta = garantirEstrutura().catch((e) => {
-        estruturaPronta = null;
-        throw e;
+    function limparAvisoTV() {
+      avisoTV = null;
+      desenharAvisoTV();
+    }
+
+    function desenharAvisoTV() {
+      var el = document.getElementById('aviso-tv');
+      if (!el) return;
+      if (avisoTV && Date.now() >= avisoTV.fimLocal) avisoTV = null;
+      if (!avisoTV || chamandoAgoraTV) {
+        el.className = '';
+        return;
+      }
+      var texto = avisoTV.texto;
+      var tamanho = texto.length <= 40 ? 4.4 : texto.length <= 90 ? 3.4 : texto.length <= 140 ? 2.7 : 2.2;
+      var quem = avisoTV.operador ? avisoTV.operador.charAt(0).toUpperCase() + avisoTV.operador.slice(1) : '';
+      document.getElementById('aviso-tv-rotulo').textContent = avisoTV.tipo === 'atencao' ? 'ATENÇÃO' : 'AVISO';
+      document.getElementById('aviso-tv-texto').textContent = texto;
+      document.getElementById('aviso-tv-texto').style.fontSize = tamanho + 'vw';
+      document.getElementById('aviso-tv-rodape').textContent = 'Expedição' + (quem ? ' \u00b7 ' + quem : '');
+      el.className = 'ativo' + (avisoTV.tipo === 'atencao' ? ' atencao' : '');
+    }
+    setInterval(desenharAvisoTV, 1000);
+
+    function lerChaveTV() {
+      try {
+        var params = new URLSearchParams(window.location.search);
+        var daUrl = (params.get('chave') || '').trim();
+        if (daUrl) {
+          try { localStorage.setItem('tv_fila_chave', daUrl); } catch (e) {}
+          params.delete('chave');
+          params.delete('chave_admin');
+          var busca = params.toString();
+          window.history.replaceState({}, '', window.location.pathname + (busca ? '?' + busca : '') + window.location.hash);
+          return daUrl;
+        }
+        return (localStorage.getItem('tv_fila_chave') || localStorage.getItem('fila_chave') || '').trim();
+      } catch (e) {
+        return '';
+      }
+    }
+
+    var CHAVE_MONITOR_TV = lerChaveTV() || '6ebc80803844443c8ce3e83e9c231d00';
+    try { localStorage.setItem('tv_fila_chave', CHAVE_MONITOR_TV); } catch (e) {}
+
+    function escaparHtmlTV(valor) {
+      return String(valor == null ? '' : valor).replace(/[&<>"']/g, function (caractere) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[caractere];
       });
     }
-    return estruturaPronta;
-  }
 
-  const exigirMonitor = (req, res, next) => {
-    if (igual(req.query.chave || req.headers['x-fila-chave'], cfg.monitorKey)) {
-      next();
-    } else {
-      res.status(401).json({ erro: 'Chave do monitor inválida.' });
-    }
-  };
-
-  const exigirAdmin = async (req, res, next) => {
-    if (igual(req.headers['x-fila-admin'], cfg.adminKey)) {
-      req.usuarioFila = null;
-      return next();
+    function pedirXhrTV(url, aoTerminar) {
+      var xhr = new XMLHttpRequest();
+      xhr.open('GET', url, true);
+      xhr.timeout = 10000;
+      xhr.onreadystatechange = function () { if (xhr.readyState === 4) aoTerminar(xhr.status, xhr.responseText); };
+      return xhr;
     }
 
-    const header = String(req.headers.authorization || '');
-    if (header.toLowerCase().startsWith('basic ') && verificarAcesso) {
-      try {
-        const decoded = Buffer.from(header.slice(6).trim(), 'base64').toString('utf8');
-        const sep = decoded.indexOf(':');
-        if (sep >= 0) {
-          const usuario = decoded.slice(0, sep);
-          const senha = decoded.slice(sep + 1);
-          const autorizado = await verificarAcesso(usuario, senha, 2);
-          if (autorizado) {
-            req.usuarioFila = usuario;
-            return next();
+    function atualizarVazioCargaTV() {
+      var el = document.getElementById('fila-carga-vazia');
+      if (!el) return;
+      el.innerHTML = (qtdCargaAgendadaTV === 0 && qtdFilaFobTV === 0)
+        ? '<div style="color:#444;font-size:0.8rem;margin-top:8px;">Fila vazia</div>'
+        : '';
+    }
+
+    // Lista da Fila FOB na TV: apenas Fila 2 (liberados no guichê / carregamento / na doca)
+    function atualizarFilaFobTV() {
+      var alvo = document.getElementById('fila-carga-fob');
+      if (!alvo) return;
+
+      var aviso = function (texto) {
+        alvo.innerHTML = '<div style="color:#888;font-size:0.8rem;margin-top:8px;">' + escaparHtmlTV(texto) + '</div>';
+        qtdFilaFobTV = -1;
+        atualizarVazioCargaTV();
+      };
+
+      if (!CHAVE_MONITOR_TV) { aviso('Chave da fila não configurada nesta TV.'); return; }
+
+      var xhr = pedirXhrTV(FILA_BASE + '/tv-lista', function (status, texto) {
+        if (status !== 200) { aviso('Não foi possível carregar a Fila FOB.'); return; }
+        try {
+          var res = JSON.parse(texto);
+          var itens = (res && res.itens ? res.itens : []).filter(function (it) {
+            return it.status === 'fila_2' || it.status === 'chamado_carga' || it.status === 'carregando';
+          });
+
+          qtdFilaFobTV = itens.length;
+          if (!itens.length) {
+            alvo.innerHTML = '';
+            atualizarVazioCargaTV();
+            return;
           }
+
+          var html = '';
+          for (var i = 0; i < itens.length; i++) {
+            var it = itens[i];
+            var posStr = String(i + 1);
+            while (posStr.length < 3) posStr = '0' + posStr;
+            var statusTag = it.status === 'carregando'
+              ? ' <span class="badge badge-carregando">CARREGANDO</span>'
+              : (it.status === 'chamado_carga' ? ' <span class="badge badge-chamada">CHAMADO</span>' : '');
+            html +=
+              '<div class="item-fila tipo-carga">' +
+                '<div class="fila-linha-topo">' +
+                  '<span class="placa-fila">' + escaparHtmlTV(it.placa) + '</span>' +
+                  '<span class="hora-fila-carga">' + escaparHtmlTV(it.hora || '') + '</span>' +
+                '</div>' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">' +
+                  '<span style="font-size:0.75rem;color:#ccc;">' + escaparHtmlTV(it.nome || '') + statusTag + '</span>' +
+                  '<span style="font-size:0.65rem;font-weight:700;color:#888;font-family:monospace;">#' + escaparHtmlTV(posStr) + '</span>' +
+                '</div>' +
+              '</div>';
+          }
+          alvo.innerHTML = html;
+          atualizarVazioCargaTV();
+        } catch (e) {
+          aviso('Resposta inválida da Fila FOB.');
         }
-      } catch (e) {
-        console.error('fila auth basic', e);
+      });
+      xhr.setRequestHeader('x-fila-chave', CHAVE_MONITOR_TV);
+      xhr.onerror = function () { aviso('Sem conexão com a Fila FOB.'); };
+      xhr.ontimeout = xhr.onerror;
+      xhr.send();
+    }
+
+    function iniciarFilaTV() {
+      if (filaTvIniciada) return;
+      filaTvIniciada = true;
+      atualizarFilaFobTV();
+      conectarSseFilaTV();
+    }
+
+    var filaSseConnection = null;
+    function conectarSseFilaTV() {
+      if (filaSseConnection && filaSseConnection.readyState !== EventSource.CLOSED) return;
+
+      filaSseConnection = new EventSource('/api/fila/eventos?chave=' + encodeURIComponent(CHAVE_MONITOR_TV));
+      filaSseConnection.onopen = atualizarFilaFobTV;
+      filaSseConnection.addEventListener('fila-update', function () {
+        atualizarFilaFobTV();
+      });
+      filaSseConnection.addEventListener('guiche-call', function (event) {
+        try {
+          mostrarChamada(JSON.parse(event.data), 'guiche');
+        } catch (e) {
+          console.error('Evento de chamada do guichê inválido:', e);
+        }
+      });
+      filaSseConnection.addEventListener('carga-call', function (event) {
+        try {
+          mostrarChamada(JSON.parse(event.data), 'carga');
+        } catch (e) {
+          console.error('Evento de chamada da Fila 2 inválido:', e);
+        }
+      });
+      filaSseConnection.addEventListener('aviso', function (event) {
+        try { mostrarAvisoTV(JSON.parse(event.data)); } catch (e) {}
+      });
+      filaSseConnection.addEventListener('aviso-limpar', function () { limparAvisoTV(); });
+    }
+    document.getElementById('overlay-inicio').addEventListener('keydown', function (event) {
+      if (event.key === 'Enter' || event.key === ' ' || event.keyCode === 13) {
+        event.preventDefault();
+        iniciarPainel();
       }
-    }
+    });
+    document.getElementById('overlay-inicio').focus();
 
-    res.status(401).json({ erro: 'Autenticação inválida.' });
-  };
+    var sseConnection = null;
+    var sseJaConectou = false;
 
-  // ---------- RELÓGIO / JANELA SEMANAL ----------
+    function conectarSseTV() {
+      if (sseConnection) sseConnection.close();
 
-  async function infoRelogio() {
-    await assegurarBanco();
-    const { rows } = await pool.query(`
-      SELECT
-        (now() AT TIME ZONE $1)::date::text AS hoje,
-        extract(dow FROM now() AT TIME ZONE $1)::int AS dia_semana,
-        extract(hour FROM now() AT TIME ZONE $1)::int AS hora,
-        extract(minute FROM now() AT TIME ZONE $1)::int AS minuto
-    `, [TZ]);
-    return rows[0];
-  }
+      var ponto = document.getElementById('ponto-conexao');
+      if (ponto) ponto.style.background = '#f59e0b';
 
-  async function janela() {
-    const r = await infoRelogio();
-    const aberta = r.dia_semana >= 1 && r.dia_semana <= 5 ||
-      r.dia_semana === 6 && (r.hora < 12 || r.hora === 12 && r.minuto === 0);
-    return { aberta };
-  }
-
-  const msgFechada = () =>
-    'Fila online fechada. A entrada funciona de segunda-feira (00h) a sábado (12h), no horário de Brasília.';
-
-  async function executarCiclo() {
-    const rel = await infoRelogio();
-    const fechamentoSemanal = rel.dia_semana === 0 ||
-      rel.dia_semana === 6 && (rel.hora > 12 || rel.hora === 12 && rel.minuto >= 1);
-    const client = await pool.connect();
-    let placasEncerradas = [];
-    try {
-      await client.query('BEGIN');
-
-      if (fechamentoSemanal) {
-        const encerradas = await client.query(`
-        WITH alvo AS (
-          SELECT id, placa, status AS anterior
-            FROM fila_motoristas
-           WHERE status = ANY($1::text[])
-             FOR UPDATE
-        ), upd AS (
-          UPDATE fila_motoristas f
-             SET status = 'cancelado',
-                 motivo = 'Fila encerrada no fechamento semanal (sábado 12h)',
-                 status_alterado_em = now(),
-                 status_alterado_por = 'sistema'
-            FROM alvo
-           WHERE f.id = alvo.id
-          RETURNING f.id, f.placa, alvo.anterior
-        ), logs AS (
-          INSERT INTO fila_log (fila_id, status_anterior, status_novo, motivo, operador)
-          SELECT id, anterior, 'cancelado',
-                 'Fila encerrada no fechamento semanal (sábado 12h)', 'sistema'
-            FROM upd
-          RETURNING fila_id
-        )
-        SELECT upd.placa FROM upd JOIN logs ON logs.fila_id = upd.id
-        `, [FILA1]);
-        placasEncerradas = encerradas.rows.map((r) => r.placa);
-      }
-
-      await client.query('COMMIT');
-    } catch (e) {
-      await client.query('ROLLBACK').catch(() => {});
-      throw e;
-    } finally {
-      client.release();
-    }
-    return placasEncerradas;
-  }
-
-  // Executa a verificação no máximo a cada 15s.
-  let cicloPromise = null;
-  let cicloUltimo = 0;
-  function processarCiclo() {
-    if (Date.now() - cicloUltimo < 15000) {
-      return Promise.resolve();
-    }
-    if (!cicloPromise) {
-      cicloPromise = executarCiclo()
-        .then((placasEncerradas) => {
-          cicloUltimo = Date.now();
-          for (const placa of placasEncerradas) broadcastFilaUpdate('fechamento-semanal', placa);
-        })
-        .finally(() => { cicloPromise = null; });
-    }
-    return cicloPromise;
-  }
-
-  // ---------- ESTADO DA PLACA (contrato do PWA) ----------
-
-  async function montarEstado(db, placa) {
-    const { rows } = await db.query(`
-      SELECT id, placa, nome, pedido, status, chamadas_guiche,
-             ${fmt('registrado_em')} AS registrado_txt,
-             ${fmt('liberado_guiche_em')} AS liberado_txt,
-             ${fmt('carregado_em')} AS carregado_txt
-        FROM fila_motoristas
-       WHERE placa = $1 AND status = ANY($2::text[])
-       ORDER BY id DESC
-       LIMIT 1
-    `, [placa, ABERTOS]);
-
-    if (!rows.length) {
-      const b = await db.query(`
-        SELECT motivo, ${fmt('ate')} AS ate_txt
-          FROM fila_bloqueios
-         WHERE placa = $1 AND ate > now()
-      `, [placa]);
-      const bloqueado = b.rowCount > 0;
-      return {
-        status: 'vazio',
-        placa,
-        nome: null,
-        pedido: null,
-        posicao: null,
-        previsao_minutos: null,
-        chamadas_guiche: 0,
-        registrado_em: null,
-        liberado_guiche_em: null,
-        carregado_em: null,
-        bloqueado_remoto: bloqueado,
-        motivo_bloqueio: bloqueado
-          ? `Acesso remoto suspenso até ${b.rows[0].ate_txt}${b.rows[0].motivo ? ' — ' + b.rows[0].motivo : ''}.`
-          : null,
+      sseConnection = new EventSource('/events/public');
+      sseConnection.onopen = function() {
+        if (ponto) ponto.style.background = '#00e676';
+        if (sseJaConectou) { atualizarTV(); atualizarFilaFobTV(); }
+        sseJaConectou = true;
+      };
+      sseConnection.addEventListener('update', function(event) {
+        try {
+          var payload = JSON.parse(event.data);
+          if (payload.type === 'agendamentos' || payload.type === 'bloqueios' || payload.type === 'usuarios' || payload.type === 'horarios') {
+            atualizarTV();
+          }
+          if (payload.type === 'fila') {
+            atualizarFilaFobTV();
+          }
+        } catch (e) {}
+      });
+      sseConnection.onerror = function() {
+        if (ponto) ponto.style.background = '#ff0000';
       };
     }
 
-    const r = rows[0];
-    const naFila1 = FILA1.includes(r.status);
-    const naFila2 = FILA2_ATIVOS.includes(r.status);
-
-    let posicao = null;
-    let previsao = null;
-    if (naFila1 || naFila2) {
-      const p = await db.query(`
-        SELECT pos FROM (
-          SELECT id, row_number() OVER (ORDER BY ${naFila1 ? ORDEM_F1 : ORDEM_F2})::int AS pos
-            FROM fila_motoristas
-           WHERE status = ANY($2::text[])
-        ) t WHERE id = $1
-      `, [r.id, naFila1 ? FILA1 : FILA2_ATIVOS]);
-      posicao = p.rows[0] ? p.rows[0].pos : 1;
-
-      // Previsão da Fila 1: ritmo médio de liberações no guichê nas últimas 4h
-      if (naFila1) {
-        const v = await db.query(`
-          SELECT count(*)::int AS n,
-                 extract(epoch FROM (max(liberado_guiche_em) - min(liberado_guiche_em))) / 60 AS span
-            FROM fila_motoristas
-           WHERE liberado_guiche_em > now() - interval '4 hours'
-        `);
-        const n = v.rows[0].n;
-        if (n >= 3 && v.rows[0].span > 0) {
-          const media = Math.min(30, Math.max(0.5, v.rows[0].span / (n - 1)));
-          previsao = Math.max(1, Math.round(posicao * media));
-        }
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) {
+        conectarSseFilaTV();
+        atualizarTV();
+        atualizarFilaFobTV();
       }
-    }
+    });
+    window.addEventListener('online', function () {
+      atualizarTV();
+      atualizarFilaFobTV();
+      conectarSseFilaTV();
+      conectarSseTV();
+    });
 
-    return {
-      status: r.status,
-      placa: r.placa,
-      nome: r.nome,
-      pedido: r.pedido,
-      posicao,
-      previsao_minutos: previsao,
-      chamadas_guiche: r.chamadas_guiche,
-      registrado_em: r.registrado_txt,
-      liberado_guiche_em: r.liberado_txt,
-      carregado_em: r.carregado_txt,
-      bloqueado_remoto: false, // com ciclo aberto o motorista segue normalmente
-      motivo_bloqueio: null,
-    };
+    var painelIniciado = false;
+
+    function iniciarPainel() {
+  if (painelIniciado) return;
+  painelIniciado = true;
+  document.getElementById('overlay-inicio').style.display = 'none';
+
+  // O toque/OK libera o áudio no navegador; também serve de teste de som
+  tocarSom('guiche');
+
+  setInterval(atualizarRelogio, 1000);
+  setInterval(atualizarDados, 3600000);
+  conectarSseTV();
+  atualizarRelogio();
+  atualizarDados();
+  iniciarFilaTV();
+
+  if (!ehMadrugada()) {
+    mostrarTelaEspera();
+  } else {
+    modeMadrugada = true;
+    document.getElementById('tela-madrugada').className = 'ativo';
   }
 
-  async function logar(client, id, anterior, novo, motivo, operador) {
-    await client.query(
-      `INSERT INTO fila_log (fila_id, status_anterior, status_novo, motivo, operador)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [id, anterior, novo, motivo || null, operador]
-    );
-  }
+  atualizarTV();
+}
 
-  // Abre transação com trava por placa (evita ciclos duplicados em cliques simultâneos)
-  async function comTravaDaPlaca(placa, fn) {
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['fila:' + placa]);
-      const out = await fn(client);
-      await client.query('COMMIT');
-      return out;
-    } catch (e) {
-      await client.query('ROLLBACK').catch(() => {});
-      throw e;
-    } finally {
-      client.release();
-    }
-  }
+    function atualizarRelogio() {
+      var d = new Date();
+      var h = d.getHours() < 10 ? '0' + d.getHours() : '' + d.getHours();
+      var m = d.getMinutes() < 10 ? '0' + d.getMinutes() : '' + d.getMinutes();
+      var hm = h + ':' + m;
 
-  // Erro "de negócio": vira resposta HTTP sem log de falha
-  class Recusa extends Error {
-    constructor(status, corpo) {
-      super(corpo.erro || 'Recusado');
-      this.status = status;
-      this.corpo = corpo;
-    }
-  }
-  function responderErro(res, e, rotulo) {
-    if (e instanceof Recusa) {
-      return res.status(e.status).json(e.corpo);
-    }
-    console.error(rotulo, e);
-    return res.status(500).json({ erro: 'Erro interno.' });
-  }
+      document.getElementById('relogio').innerHTML           = hm;
+      document.getElementById('madrugada-relogio').innerHTML = hm;
+      document.getElementById('espera-relogio').innerHTML    = hm;
 
-  // ---------- MOTORISTA (PWA) ----------
-
-  router.get('/eventos', async (req, res) => {
-    const placa = req.query.placa ? normPlaca(req.query.placa) : null;
-    if (req.query.placa && !placa) {
-      return res.status(400).json({ erro: 'Placa inválida.' });
+      var dias  = ['Domingo','Segunda','Terça','Quarta','Quinta','Sexta','Sábado'];
+      var meses = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
+      document.getElementById('espera-data').innerHTML = dias[d.getDay()] + ', ' + d.getDate() + ' de ' + meses[d.getMonth()];
     }
 
-    let chamadaRecente = null;
-    if (!placa) {
-      try {
-        await assegurarBanco();
-        const resultado = await pool.query(
-          `SELECT id, placa, nome, chamadas_guiche,
-                  status_alterado_por AS operador,
-                  (EXTRACT(EPOCH FROM status_alterado_em) * 1000)::bigint AS ts
-             FROM fila_motoristas
-            WHERE status = 'chamado_guiche'
-              AND status_alterado_em >= now() - interval '15 seconds'
-            ORDER BY status_alterado_em DESC, id DESC
-            LIMIT 1`
-        );
-        chamadaRecente = resultado.rows[0] || null;
-      } catch (e) {
-        responderErro(res, e, 'fila eventos');
+    function atualizarDados() {
+      var xhrW = new XMLHttpRequest();
+      xhrW.open('GET', '/api/weather', true);
+      xhrW.onreadystatechange = function() {
+        if (xhrW.readyState !== 4 || xhrW.status !== 200) return;
+        try {
+          dadosClima = JSON.parse(xhrW.responseText);
+          atualizarTelaEspera();
+        } catch(e) {}
+      };
+      xhrW.send();
+
+      dadosTransito = null;
+      horaUltimaAtualizacao = '';
+    }
+
+    function atualizarTelaEspera() {
+      if (!dadosClima) return;
+      document.getElementById('espera-temp').innerHTML  = dadosClima.temperatura + '°';
+      document.getElementById('espera-desc').innerHTML  = dadosClima.descricao || '';
+      document.getElementById('espera-icone').innerHTML = iconeClima(dadosClima.descricao);
+    }
+
+    function mostrarTelaEspera() {
+      var vid = document.getElementById('video-container');
+      if (vid) { vid.style.display = 'none'; vid.className = ''; }
+      var info = document.getElementById('info-container');
+      if (info) { info.style.display = 'none'; info.className = ''; }
+      var painel = document.getElementById('painel-principal');
+      if (painel) painel.style.display = 'none';
+      var tela = document.getElementById('tela-espera');
+      if (tela) tela.className = 'ativo';
+      atualizarTelaEspera();
+    }
+
+    function esconderTelaEspera() {
+      document.getElementById('tela-espera').className = '';
+    }
+
+    function mostrarInfo() {
+      var vid = document.getElementById('video-container');
+      if (vid) { vid.style.display = 'none'; vid.className = ''; }
+      var painel = document.getElementById('painel-principal');
+      if (painel) painel.style.display = 'none';
+
+      var infoCont = document.getElementById('info-container');
+      if (infoCont) { infoCont.style.display = 'flex'; infoCont.className = 'ativo'; }
+
+      renderInfoClima();
+      indiceInfo++;
+      mostrarTelaEspera();
+    }
+
+    setInterval(function() { mostrarInfo(); }, 20000);
+
+    function iconeClima(descricao) {
+      if (!descricao) return '🌡️';
+      var d = descricao.toLowerCase();
+      if (d.indexOf('sol') !== -1 || d.indexOf('limpo') !== -1 || d.indexOf('aberto') !== -1) return '☀️';
+      if (d.indexOf('nublado') !== -1 || d.indexOf('encoberto') !== -1) return '☁️';
+      if (d.indexOf('nuvem') !== -1 || d.indexOf('parcial') !== -1) return '⛅';
+      if (d.indexOf('chuva') !== -1 || d.indexOf('chuvisco') !== -1 || d.indexOf('garoa') !== -1) return '🌧️';
+      if (d.indexOf('tempest') !== -1 || d.indexOf('trovão') !== -1) return '⛈️';
+      if (d.indexOf('nebl') !== -1 || d.indexOf('névoa') !== -1) return '🌫️';
+      return '🌡️';
+    }
+
+    function renderInfoClima() {
+      var el = document.getElementById('info-conteudo');
+      if (!dadosClima) {
+        el.innerHTML = '<div class="clima-wrap"><div class="clima-titulo">CLIMA — ITABORAÍ</div><div class="clima-desc" style="color:#444;">Carregando...</div></div>';
         return;
       }
+      var icone = iconeClima(dadosClima.descricao);
+      var alertaChuva = '';
+      if (dadosClima.previsao && dadosClima.previsao.toLowerCase().indexOf('chuva') !== -1) {
+        alertaChuva = '<div style="margin-top:15px;padding-top:10px;border-top:1px dashed rgba(255,255,255,0.1);color:#ff6d00;font-weight:700;font-size:0.85rem;">[!] PREVISÃO: ' + dadosClima.previsao + '</div>';
+      }
+      el.innerHTML =
+        '<div class="clima-wrap">' +
+          '<div class="clima-titulo">CONDIÇÕES METEOROLÓGICAS ATUAIS</div>' +
+          '<div class="clima-display-principal">' +
+            '<div class="clima-icone-destaque">' + icone + '</div>' +
+            '<div class="clima-temp">' + dadosClima.temperatura + '°</div>' +
+          '</div>' +
+          '<div class="clima-box-detalhes">' +
+            '<div class="clima-desc">' + dadosClima.descricao + '</div>' +
+            '<div class="clima-stats">' +
+              '<div class="clima-stat-item">' +
+                '<div class="clima-stat-label">Vento</div>' +
+                '<div class="clima-stat-valor">' + dadosClima.vento + ' km/h</div>' +
+              '</div>' +
+              '<div class="clima-stat-item">' +
+                '<div class="clima-stat-label">Condição</div>' +
+                '<div class="clima-stat-valor">' + icone + '</div>' +
+              '</div>' +
+            '</div>' +
+            alertaChuva +
+          '</div>' +
+        '</div>';
     }
 
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders?.();
-    res.write(': connected\n\n');
-
-    const client = { res, placa: placa || null, heartbeat: null };
-    client.heartbeat = setInterval(() => {
+    function simplificarNome(p) {
+      var s = (p || '').toUpperCase();
+      if (s.indexOf('CPIII')  !== -1 || s.indexOf('CP-III') !== -1 || s.indexOf('RS-SC') !== -1) return 'CPIII';
+      if (s.indexOf('MAUA')   !== -1 || s.indexOf('F-32-SC-V-MA') !== -1) return 'MAUA';
+      if (s.indexOf('E32')    !== -1 || s.indexOf('E-32')  !== -1) return 'E32';
+      if (s.indexOf('M25')    !== -1 || s.indexOf('25-MA') !== -1) return 'M25KG';
+      if (s.indexOf('CPV')    !== -1 || s.indexOf('ARI')   !== -1) return 'CPV';
+      if (s.indexOf('CPII')   !== -1 || s.indexOf('CP-II') !== -1) return 'CPII';
+      return p || '';
+    }
+    function classeProduto(n) {
+      if (n === 'CPIII') return 'badge-cpiii';
+      if (n === 'MAUA')  return 'badge-maua';
+      if (n === 'E32')   return 'badge-cpii';
+      if (n === 'M25KG') return 'badge-m25';
+      if (n === 'CPV')   return 'badge-cpv';
+      if (n === 'CPII')  return 'badge-cpii';
+      return 'badge-geral';
+    }
+    function badgesProduto(raw) {
+      if (!raw) return '';
+      var nomes = [];
       try {
-        res.write(': ping\n\n');
-      } catch (e) {
-        clearInterval(client.heartbeat);
-        filaSseClients.delete(client);
-        res.end();
-      }
-    }, 15000);
-    filaSseClients.add(client);
-
-    if (chamadaRecente) {
-      res.write(`event: guiche-call\ndata: ${JSON.stringify({
-        ...chamadaRecente,
-        replay: true
-      })}\n\n`);
-    }
-
-    // TV/painel que conectou (ou reconectou) com um aviso no ar: reexibe sem tocar o som
-    if (!placa && avisoAtual && avisoAtual.fim > Date.now()) {
-      res.write(`event: aviso\ndata: ${JSON.stringify({ ...avisoPublico(avisoAtual), replay: true })}\n\n`);
-    }
-
-    res.on('close', () => {
-      clearInterval(client.heartbeat);
-      filaSseClients.delete(client);
-    });
-  });
-
-  router.get('/meu-status', async (req, res) => {
-    try {
-      const placa = normPlaca(req.query.placa);
-      if (!RE_PLACA.test(placa)) {
-        return res.status(400).json({ erro: 'Placa inválida. Exemplos: ABC1234 ou ABC1D23.' });
-      }
-      await processarCiclo();
-      res.json(await montarEstado(pool, placa));
-    } catch (e) {
-      responderErro(res, e, 'fila meu-status');
-    }
-  });
-
-  router.post('/entrar-fob', async (req, res) => {
-    const b = req.body || {};
-    const placa = normPlaca(b.placa);
-    const nome = String(b.nome || '').trim().replace(/\s+/g, ' ').slice(0, 40);
-    const pedido = String(b.pedido || '').trim().slice(0, 30);
-    const deviceToken = String(b.device_token || '').slice(0, 80) || null;
-
-    if (!RE_PLACA.test(placa)) {
-      return res.status(400).json({ erro: 'Placa inválida. Exemplos: ABC1234 ou ABC1D23.' });
-    }
-    if (nome.length < 2 || !/^\p{L}[\p{L}' .-]*$/u.test(nome)) {
-      return res.status(400).json({ erro: 'Informe o nome do motorista.' });
-    }
-    if (!/^[A-Za-z0-9./-]{3,30}$/.test(pedido)) {
-      return res.status(400).json({ erro: 'Informe o número do pedido.' });
-    }
-
-    try {
-      await processarCiclo();
-      const j = await janela();
-      if (!j.aberta) {
-        return res.status(403).json({ erro: msgFechada() });
-      }
-
-      const lim = await pool.query(
-        `SELECT count(*)::int AS n FROM fila_motoristas
-          WHERE ip = $1 AND registrado_em > now() - interval '10 minutes'`,
-        [ipDe(req)]
-      );
-      if (lim.rows[0].n >= cfg.maxPorIp10min) {
-        return res.status(429).json({ erro: 'Muitos registros deste aparelho. Procure o guichê da expedição.' });
-      }
-
-      await comTravaDaPlaca(placa, async (client) => {
-        const atual = await montarEstado(client, placa);
-        if (atual.status !== 'vazio') {
-          throw new Recusa(409, { erro: `A placa ${placa} já tem um ciclo em andamento.`, estado_atual: atual });
+        var parsed = JSON.parse(raw);
+        if (parsed && parsed.length) {
+          for (var i = 0; i < parsed.length; i++) {
+            var n = simplificarNome(parsed[i].produto);
+            if (n) nomes.push(n);
+          }
         }
-        if (atual.bloqueado_remoto) {
-          throw new Recusa(403, {
-            erro: `${atual.motivo_bloqueio} Compareça ao guichê da expedição.`,
-            bloqueado_remoto: true,
-          });
-        }
-        const rel = await infoRelogio();
-        const ins = await client.query(
-          `INSERT INTO fila_motoristas
-             (data_fila, placa, nome, pedido, ip, user_agent, device_token, status)
-           VALUES ($1::date, $2, $3, $4, $5, $6, $7, 'fila_1')
-           RETURNING id`,
-          [
-            rel.hoje, placa, nome, pedido, ipDe(req),
-            String(req.headers['user-agent'] || '').slice(0, 300),
-            deviceToken,
-          ]
-        );
-        await logar(client, ins.rows[0].id, null, 'fila_1', 'Entrada pelo PWA', 'motorista');
-      });
-
-      broadcastFilaUpdate('entrar-fob', placa);
-      res.json(await montarEstado(pool, placa));
-    } catch (e) {
-      responderErro(res, e, 'fila entrar-fob');
-    }
-  });
-
-  router.post('/desistir', async (req, res) => {
-    const placa = normPlaca(req.body && req.body.placa);
-    if (!RE_PLACA.test(placa)) {
-      return res.status(400).json({ erro: 'Placa inválida.' });
-    }
-    try {
-      let mudou = false;
-      await comTravaDaPlaca(placa, async (client) => {
-        const { rows } = await client.query(
-          `SELECT id, status FROM fila_motoristas
-            WHERE placa = $1 AND status = ANY($2::text[])
-            ORDER BY id DESC LIMIT 1 FOR UPDATE`,
-          [placa, ABERTOS]
-        );
-        if (!rows.length) {
-          return; // já está vazio
-        }
-        if (!FILA1.includes(rows[0].status)) {
-          throw new Recusa(409, { erro: 'Só é possível sair da fila enquanto aguarda o guichê.' });
-        }
-        await client.query(
-          `UPDATE fila_motoristas
-              SET status = 'cancelado', motivo = 'Desistência do motorista',
-                  status_alterado_em = now(), status_alterado_por = 'motorista'
-            WHERE id = $1`,
-          [rows[0].id]
-        );
-        await logar(client, rows[0].id, rows[0].status, 'cancelado', 'Desistência do motorista', 'motorista');
-        mudou = true;
-      });
-      if (mudou) broadcastFilaUpdate('desistir', placa);
-      res.json(await montarEstado(pool, placa));
-    } catch (e) {
-      responderErro(res, e, 'fila desistir');
-    }
-  });
-
-  router.post('/finalizar-entrega', async (req, res) => {
-    const placa = normPlaca(req.body && req.body.placa);
-    if (!RE_PLACA.test(placa)) {
-      return res.status(400).json({ erro: 'Placa inválida.' });
-    }
-    try {
-      await comTravaDaPlaca(placa, async (client) => {
-        const { rows } = await client.query(
-          `SELECT id, status FROM fila_motoristas
-            WHERE placa = $1 AND status = ANY($2::text[])
-            ORDER BY id DESC LIMIT 1 FOR UPDATE`,
-          [placa, ABERTOS]
-        );
-        if (!rows.length) {
-          throw new Recusa(404, { erro: 'Nenhuma entrega pendente para esta placa.' });
-        }
-        if (rows[0].status !== 'carregado') {
-          throw new Recusa(409, { erro: 'Este veículo ainda não consta como carregado.' });
-        }
-        const u = await client.query(
-          `UPDATE fila_motoristas
-              SET status = 'entrega_concluida',
-                  entrega_concluida_em = now(),
-                  duracao_minutos = CASE WHEN carregado_em IS NULL THEN NULL
-                                         ELSE round(extract(epoch FROM (now() - carregado_em)) / 60)::int END,
-                  alerta_tempo = CASE
-                                   WHEN carregado_em IS NULL THEN NULL
-                                   WHEN now() - carregado_em < interval '30 minutes' THEN 'vermelho'
-                                   WHEN now() - carregado_em < interval '60 minutes' THEN 'amarelo'
-                                   ELSE NULL
-                                 END,
-                  status_alterado_em = now(), status_alterado_por = 'motorista'
-            WHERE id = $1
-            RETURNING duracao_minutos, alerta_tempo`,
-          [rows[0].id]
-        );
-        const d = u.rows[0];
-        await logar(
-          client, rows[0].id, 'carregado', 'entrega_concluida',
-          d.duracao_minutos != null
-            ? `Entrega em ${d.duracao_minutos} min${d.alerta_tempo ? ' (alerta ' + d.alerta_tempo + ')' : ''}`
-            : 'Entrega concluída',
-          'motorista'
-        );
-      });
-      broadcastFilaUpdate('finalizar-entrega', placa);
-      res.json({ ok: true, status: 'vazio', placa });
-    } catch (e) {
-      responderErro(res, e, 'fila finalizar-entrega');
-    }
-  });
-
-  router.post('/desfazer-entrega', async (req, res) => {
-    const placa = normPlaca(req.body && req.body.placa);
-    if (!RE_PLACA.test(placa)) {
-      return res.status(400).json({ erro: 'Placa inválida.' });
-    }
-    try {
-      await comTravaDaPlaca(placa, async (client) => {
-        const aberto = await client.query(
-          `SELECT 1 FROM fila_motoristas WHERE placa = $1 AND status = ANY($2::text[]) LIMIT 1`,
-          [placa, ABERTOS]
-        );
-        if (aberto.rowCount) {
-          throw new Recusa(409, { erro: 'Esta placa já entrou em uma nova fila.' });
-        }
-        const { rows } = await client.query(
-          `SELECT id FROM fila_motoristas
-            WHERE placa = $1
-              AND status = 'entrega_concluida'
-              AND status_alterado_por = 'motorista'
-              AND entrega_concluida_em > now() - make_interval(secs => $2)
-            ORDER BY id DESC LIMIT 1 FOR UPDATE`,
-          [placa, cfg.desfazerSeg]
-        );
-        if (!rows.length) {
-          throw new Recusa(409, { erro: 'O prazo de 3 minutos para desfazer já passou.' });
-        }
-        await client.query(
-          `UPDATE fila_motoristas
-              SET status = 'carregado', entrega_concluida_em = NULL,
-                  duracao_minutos = NULL, alerta_tempo = NULL,
-                  status_alterado_em = now(), status_alterado_por = 'motorista'
-            WHERE id = $1`,
-          [rows[0].id]
-        );
-        await logar(client, rows[0].id, 'entrega_concluida', 'carregado', 'Entrega desfeita pelo motorista', 'motorista');
-      });
-      broadcastFilaUpdate('desfazer-entrega', placa);
-      res.json(await montarEstado(pool, placa));
-    } catch (e) {
-      responderErro(res, e, 'fila desfazer-entrega');
-    }
-  });
-
-  // TV da portaria: apenas Fila 2 (coluna CARGA)
-  router.get('/tv-lista', exigirMonitor, async (req, res) => {
-    try {
-      await processarCiclo();
-      const { rows } = await pool.query(
-        `SELECT row_number() OVER (ORDER BY ${ORDEM_F2})::int AS posicao,
-                id, placa, nome, status,
-                ${fmt('COALESCE(liberado_guiche_em, registrado_em)', 'HH24:MI:SS')} AS hora
-           FROM fila_motoristas
-          WHERE status = ANY($1::text[])
-          ORDER BY ${ORDEM_F2}`,
-        [FILA2_ATIVOS]
-      );
-      res.json({ itens: rows });
-    } catch (e) {
-      responderErro(res, e, 'fila tv-lista');
-    }
-  });
-
-  router.get('/:id/carga', exigirAdmin, async (req, res) => {
-    const id = Number(req.params.id);
-    if (!Number.isSafeInteger(id) || id < 1) {
-      return res.status(400).json({ erro: 'Registro inválido.' });
-    }
-
-    try {
-      await assegurarBanco();
-      const resultado = await pool.query(
-        `SELECT id, placa, nome, status, produto, transportadora, nota_fiscal, quantidade
-           FROM fila_motoristas
-          WHERE id = $1`,
-        [id]
-      );
-      if (!resultado.rowCount) {
-        return res.status(404).json({ erro: 'Veículo não encontrado na fila.' });
+      } catch(e) {
+        var n2 = simplificarNome(raw);
+        if (n2) nomes.push(n2);
       }
-      if (!['fila_2', 'chamado_carga', 'carregando'].includes(resultado.rows[0].status)) {
-        return res.status(409).json({ erro: 'Este veículo não está mais ativo na Fila 2.' });
+      var html = '';
+      for (var j = 0; j < nomes.length; j++) {
+        html += '<span class="badge-produto ' + classeProduto(nomes[j]) + '">' + nomes[j] + '</span>';
       }
-      res.json(resultado.rows[0]);
-    } catch (e) {
-      responderErro(res, e, 'fila carga get');
-    }
-  });
-
-  router.put('/:id/carga', exigirAdmin, async (req, res) => {
-    const id = Number(req.params.id);
-    const b = req.body || {};
-    if (!Number.isSafeInteger(id) || id < 1) {
-      return res.status(400).json({ erro: 'Registro inválido.' });
+      return html;
     }
 
-    const nome = String(b.nome || '').trim().replace(/\s+/g, ' ');
-    const transportadora = String(b.transportadora || '').trim();
-    const operador = String(req.usuarioFila || b.operador || '').trim().slice(0, 60);
-    if (nome && (nome.length < 2 || nome.length > 40 || !/^\p{L}[\p{L}' .-]*$/u.test(nome))) {
-      return res.status(400).json({ erro: 'Nome do motorista inválido.' });
-    }
-    if (transportadora.length > 120) {
-      return res.status(400).json({ erro: 'Nome da transportadora muito longo.' });
-    }
-    if (!operador) {
-      return res.status(400).json({ erro: 'Informe o nome do operador.' });
-    }
-    if (!Array.isArray(b.produtos) || b.produtos.length < 1 || b.produtos.length > 20) {
-      return res.status(400).json({ erro: 'Informe os produtos da carga.' });
-    }
-
-    const produtos = [];
-    for (const item of b.produtos) {
-      const produto = String(item && item.produto || '').trim();
-      const quantidade = String(item && item.quantidade || '').trim();
-      const nf = String(item && item.nf || '').trim();
-      if (!produto || produto.length > 100 || !quantidade || quantidade.length > 80 || !nf || nf.length > 80) {
-        return res.status(400).json({ erro: 'Revise produto, quantidade e nota fiscal.' });
-      }
-      produtos.push({ produto, quantidade, nf });
-    }
-
-    let client;
-    try {
-      await assegurarBanco();
-      client = await pool.connect();
-      await client.query('BEGIN');
-      const atual = await client.query(
-        `SELECT placa, status FROM fila_motoristas WHERE id = $1 FOR UPDATE`,
-        [id]
-      );
-      if (!atual.rowCount) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ erro: 'Veículo não encontrado na fila.' });
-      }
-      if (!['fila_2', 'chamado_carga', 'carregando'].includes(atual.rows[0].status)) {
-        await client.query('ROLLBACK');
-        return res.status(409).json({ erro: 'Este veículo não está mais ativo na Fila 2.' });
-      }
-
-      const primeiroProduto = produtos[0];
-      await client.query(
-        `UPDATE fila_motoristas
-            SET nome = COALESCE(NULLIF($2, ''), nome),
-                produto = $3,
-                transportadora = $4,
-                nota_fiscal = $5,
-                quantidade = $6
-          WHERE id = $1`,
-        [
-          id,
-          nome,
-          JSON.stringify(produtos),
-          transportadora || null,
-          primeiroProduto.nf,
-          primeiroProduto.quantidade
-        ]
-      );
-      await logar(
-        client,
-        id,
-        atual.rows[0].status,
-        atual.rows[0].status,
-        'Dados da carga FOB atualizados',
-        operador
-      );
-      await client.query('COMMIT');
-
-      const placa = normPlaca(atual.rows[0].placa);
-      broadcastFilaUpdate('carga', placa);
-      res.json({
-        ok: true,
-        id,
-        placa,
-        nome: nome || undefined,
-        produto: JSON.stringify(produtos),
-        transportadora: transportadora || null,
-        nota_fiscal: primeiroProduto.nf,
-        quantidade: primeiroProduto.quantidade,
-        operador
-      });
-    } catch (e) {
-      if (client) await client.query('ROLLBACK').catch(() => {});
-      responderErro(res, e, 'fila carga put');
-    } finally {
-      if (client) client.release();
-    }
-  });
-
-  router.get('/lista', exigirAdmin, async (req, res) => {
-    try {
-      await processarCiclo();
-      const data = /^\d{4}-\d{2}-\d{2}$/.test(req.query.data || '') ? req.query.data : null;
-      const { rows } = await pool.query(
-        `SELECT id, placa, nome, pedido, status, motivo, chamadas_guiche,
-                ${fmt('registrado_em', 'HH24:MI:SS')} AS hora,
-                ${fmt('registrado_em', 'DD/MM/YYYY HH24:MI:SS')} AS registrado_txt,
-                ${fmt('liberado_guiche_em', 'HH24:MI:SS')} AS liberado_hora,
-                ${fmt('carregado_em', 'HH24:MI:SS')} AS carregado_hora,
-                ${fmt('entrega_concluida_em', 'HH24:MI:SS')} AS entrega_hora,
-                duracao_minutos, alerta_tempo,
-                ${fmt('status_alterado_em', 'HH24:MI:SS')} AS alterado_hora,
-                status_alterado_por
-           FROM fila_motoristas
-          WHERE status = ANY($2::text[])
-             OR data_fila = COALESCE($1::date, (now() AT TIME ZONE '${TZ}')::date)
-          ORDER BY CASE
-                     WHEN status = ANY($3::text[]) THEN 0
-                     WHEN status = ANY($4::text[]) THEN 1
-                     WHEN status = 'carregado' THEN 2
-                     ELSE 3
-                   END,
-                   CASE
-                     WHEN status = ANY($3::text[]) THEN registrado_em
-                     WHEN status = ANY($4::text[]) THEN COALESCE(liberado_guiche_em, registrado_em)
-                     ELSE registrado_em
-                   END,
-                   id`,
-        [data, ABERTOS, FILA1, FILA2_ATIVOS]
-      );
-      const d = await pool.query(
-        `SELECT to_char(COALESCE($1::date, (now() AT TIME ZONE '${TZ}')::date), 'DD/MM/YYYY') AS data_txt,
-                to_char(now() AT TIME ZONE '${TZ}', 'DD/MM/YYYY HH24:MI:SS') AS emitido_em`,
-        [data]
-      );
-      res.json({
-        data: d.rows[0].data_txt,
-        emitido_em: d.rows[0].emitido_em,
-        total: rows.length,
-        itens: rows,
-      });
-    } catch (e) {
-      responderErro(res, e, 'fila lista');
-    }
-  });
-
-  // Troca de status pela operação (painel do faturista).
-  // Transições permitidas (destino <- origens):
-  const TRANSICOES = {
-    fila_1: ['chamado_guiche'],
-    chamado_guiche: FILA1,
-    fila_2: [...FILA1, 'chamado_carga', 'carregando'], // liberar para Fila 2 (ou voltar à espera)
-    chamado_carga: FILA2,
-    carregando: FILA2,
-    carregado: ['fila_2', 'chamado_carga', 'carregando'],
-    ausente: ESPERA,
-    cancelado: [...ESPERA, 'carregando'], // estorno: só antes de carregar
-  };
-
-  // Regras:
-  //   chamado_guiche: soma 1 em chamadas_guiche (1/3, 2/3, 3/3). Se a placa já recebeu as 3
-  //                   chamadas e o faturista chama de novo (sem comparecimento), cai para 'ausente'.
-  //   fila_2:         grava liberado_guiche_em (só na primeira vez)
-  //   carregado:      grava carregado_em (some da TV)
-  router.post('/:id/status', exigirAdmin, async (req, res) => {
-    const id = parseInt(req.params.id, 10);
-    const { status, motivo, operador } = req.body || {};
-    if (!Number.isInteger(id)) {
-      return res.status(400).json({ erro: 'Registro inválido.' });
-    }
-    if (!TRANSICOES[status]) {
-      return res.status(400).json({ erro: 'Status inválido.' });
-    }
-    const op = String(req.usuarioFila || operador || '').trim().slice(0, 60);
-    if (!op) {
-      return res.status(400).json({ erro: 'Informe o nome do operador.' });
-    }
-    let mot = String(motivo || '').trim().slice(0, 300);
-    if (STATUS_COM_MOTIVO.includes(status) && mot.length < 3) {
-      return res.status(400).json({ erro: 'Informe o motivo.' });
-    }
-
-    const client = await pool.connect();
-    try {
-      await assegurarBanco();
-      await client.query('BEGIN');
-      const atual = await client.query(
-        `SELECT placa, nome, status, chamadas_guiche FROM fila_motoristas WHERE id = $1 FOR UPDATE`,
-        [id]
-      );
-      if (!atual.rowCount) {
-        await client.query('ROLLBACK');
-        return res.status(404).json({ erro: 'Não encontrado.' });
-      }
-      const de = atual.rows[0].status;
-      if (!TRANSICOES[status].includes(de)) {
-        await client.query('ROLLBACK');
-        return res.status(409).json({ erro: `Não é possível passar de "${de}" para "${status}".` });
-      }
-
-      let novo = status;
-      let chamadas = atual.rows[0].chamadas_guiche;
-      let derrubado = false;
-
-      if (status === 'chamado_guiche') {
-        if (chamadas >= 3) {
-          novo = 'ausente';
-          derrubado = true;
-          mot = '3 chamadas no guichê sem comparecimento';
+    function atualizarTV() {
+      var xhr = new XMLHttpRequest();
+      xhr.open('GET', API_URL, true);
+      xhr.onreadystatechange = function() {
+        if (xhr.readyState !== 4) return;
+        var ponto = document.getElementById('ponto-conexao');
+        if (xhr.status === 200) {
+          ponto.style.background = '#00e676';
+          try { processarDados(JSON.parse(xhr.responseText)); } catch(e) {}
         } else {
-          chamadas += 1;
+          ponto.style.background = '#ff0000';
+        }
+      };
+      xhr.send();
+    }
+
+    function processarDados(dados) {
+      var chamando       = null;
+      var listaAgendados = [];
+      var agendamentosVistos = Object.create(null);
+      var hoje = dataHojeSP();
+      for (var i = 0; i < dados.length; i++) {
+        if (dados[i].status === 'chamando') chamando = dados[i];
+        if (dados[i].status === 'agendado') {
+          var item = dados[i];
+          var data = String(item.data || '').slice(0, 10);
+          var tipo = String(item.tipo_operacao || '').trim().toUpperCase();
+          var placa = String(item.placa || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+          var chave = data + '|' + placa;
+          if (data >= hoje && tipo !== 'FOB' && placa && !agendamentosVistos[chave]) {
+            agendamentosVistos[chave] = true;
+            listaAgendados.push(item);
+          }
         }
       }
-
-      await client.query(
-        `UPDATE fila_motoristas
-            SET status = $2::text,
-                motivo = $3,
-                status_alterado_em = now(),
-                status_alterado_por = $4,
-                chamadas_guiche = $5,
-                liberado_guiche_em = CASE WHEN $2::text = 'fila_2'
-                                          THEN COALESCE(liberado_guiche_em, now()) ELSE liberado_guiche_em END,
-                carregado_em = CASE WHEN $2::text = 'carregado' THEN now() ELSE carregado_em END
-          WHERE id = $1`,
-        [id, novo, mot || null, op, chamadas]
-      );
-      await logar(
-        client, id, de, novo,
-        novo === 'chamado_guiche' ? `Chamada ${chamadas}/3${mot ? ' — ' + mot : ''}` : mot,
-        op
-      );
-      await client.query('COMMIT');
-      const placaAtual = atual.rows[0].placa || null;
-      if (placaAtual) {
-        broadcastFilaUpdate('status', placaAtual);
-        if (novo === 'chamado_guiche' || novo === 'chamado_carga') {
-          broadcastChamada(novo === 'chamado_carga' ? 'carga-call' : 'guiche-call', {
-            id,
-            placa: normPlaca(placaAtual),
-            nome: atual.rows[0].nome || '',
-            chamadas_guiche: chamadas,
-            operador: op,
-            ts: Date.now(),
-            replay: false
-          });
-        }
-      }
-      res.json({ ok: true, status: novo, chamadas_guiche: chamadas, derrubado });
-    } catch (e) {
-      await client.query('ROLLBACK').catch(() => {});
-      console.error('fila status', e);
-      res.status(500).json({ erro: 'Erro interno.' });
-    } finally {
-      client.release();
-    }
-  });
-
-  // Aviso para a TV da portaria. Corpo: { tipo: 'aviso' | 'atencao', texto, segundos?, operador? }
-  // O nome no rodapé da TV é o usuário autenticado (req.usuarioFila); 'operador' só vale
-  // quando o acesso é pela chave x-fila-admin.
-  router.post('/aviso', exigirAdmin, (req, res) => {
-    const b = req.body || {};
-    const tipo = String(b.tipo || '').trim().toLowerCase();
-    const texto = String(b.texto || '').replace(/\s+/g, ' ').trim();
-    const op = String(req.usuarioFila || b.operador || '').trim().slice(0, 60);
-    let seg = Math.round(Number(b.segundos));
-    if (!Number.isFinite(seg)) seg = 60;
-    seg = Math.min(1800, Math.max(10, seg));
-
-    if (!AVISO_TIPOS.includes(tipo)) {
-      return res.status(400).json({ erro: 'Escolha o tipo: Aviso ou Atenção.' });
-    }
-    if (texto.length < 3) {
-      return res.status(400).json({ erro: 'Escreva a mensagem do aviso.' });
-    }
-    if (texto.length > AVISO_MAX_CARACTERES) {
-      return res.status(400).json({ erro: `A mensagem pode ter no máximo ${AVISO_MAX_CARACTERES} caracteres.` });
-    }
-    if (!op) {
-      return res.status(400).json({ erro: 'Não foi possível identificar quem está enviando.' });
-    }
-
-    const aviso = { id: Date.now(), tipo, texto, operador: op, fim: Date.now() + seg * 1000 };
-    avisoAtual = aviso;
-    clearTimeout(avisoTimer);
-    avisoTimer = setTimeout(() => {
-      if (avisoAtual && avisoAtual.id === aviso.id) avisoAtual = null;
-    }, seg * 1000);
-
-    console.log(`[fila] aviso TV (${tipo}) por ${op}: ${texto}`);
-    const dados = avisoPublico(aviso);
-    broadcastAviso('aviso', dados);
-    res.json({ ok: true, ...dados });
-  });
-
-  // Tira o aviso da TV
-  router.delete('/aviso', exigirAdmin, (req, res) => {
-    avisoAtual = null;
-    clearTimeout(avisoTimer);
-    broadcastAviso('aviso-limpar', { ts: Date.now() });
-    res.json({ ok: true });
-  });
-
-  // Cadastro rápido de motorista novo/esporádico direto na Fila 2 (sem passar pelo PWA).
-  // Não é barrado por bloqueio remoto: é exatamente o caminho do motorista penalizado.
-  router.post('/novo-fila2', exigirAdmin, async (req, res) => {
-    const b = req.body || {};
-    const placa = normPlaca(b.placa);
-    const nome = String(b.nome || '').trim().replace(/\s+/g, ' ').slice(0, 40);
-    const pedido = String(b.pedido || '').trim().slice(0, 30) || null;
-    const op = String(req.usuarioFila || b.operador || '').trim().slice(0, 60);
-
-    if (!RE_PLACA.test(placa)) {
-      return res.status(400).json({ erro: 'Placa inválida. Exemplos: ABC1234 ou ABC1D23.' });
-    }
-    if (nome.length < 2 || !/^\p{L}[\p{L}' .-]*$/u.test(nome)) {
-      return res.status(400).json({ erro: 'Informe o nome do motorista.' });
-    }
-    if (!op) {
-      return res.status(400).json({ erro: 'Informe o nome do operador.' });
-    }
-
-    try {
-      await processarCiclo();
-      const id = await comTravaDaPlaca(placa, async (client) => {
-        const atual = await montarEstado(client, placa);
-        if (atual.status !== 'vazio') {
-          throw new Recusa(409, {
-            erro: `A placa ${placa} já tem um ciclo em andamento (${atual.status}). Use as ações da linha dela.`,
-            estado_atual: atual,
-          });
-        }
-        const rel = await infoRelogio();
-        const ins = await client.query(
-          `INSERT INTO fila_motoristas
-             (data_fila, placa, nome, pedido, ip, user_agent,
-              status, liberado_guiche_em, status_alterado_em, status_alterado_por)
-           VALUES ($1::date, $2, $3, $4, $5, 'painel', 'fila_2', now(), now(), $6)
-           RETURNING id`,
-          [rel.hoje, placa, nome, pedido, ipDe(req), op]
-        );
-        await logar(client, ins.rows[0].id, null, 'fila_2', 'Cadastro direto na Fila 2 pelo painel', op);
-        return ins.rows[0].id;
+      chamandoAgoraTV = !!chamando;
+      desenharAvisoTV();
+      listaAgendados.sort(function(a, b) {
+        return new Date(a.data + ' ' + a.hora) - new Date(b.data + ' ' + b.hora);
       });
-      broadcastFilaUpdate('novo-fila2', placa);
-      res.json({ ok: true, id, estado: await montarEstado(pool, placa) });
-    } catch (e) {
-      responderErro(res, e, 'fila novo-fila2');
-    }
-  });
 
-  // Bloqueios de acesso remoto ativos (para a aba Relatório/Auditoria)
-  router.get('/bloqueios', exigirAdmin, async (req, res) => {
-    try {
-      await assegurarBanco();
-      const { rows } = await pool.query(
-        `SELECT placa, motivo, criado_por,
-                ${fmt('ate', 'DD/MM/YYYY HH24:MI')} AS ate_txt,
-                ${fmt('criado_em', 'DD/MM/YYYY HH24:MI')} AS criado_txt
-           FROM fila_bloqueios
-          WHERE ate > now()
-          ORDER BY ate`
-      );
-      res.json({ itens: rows });
-    } catch (e) {
-      responderErro(res, e, 'fila bloqueios');
-    }
-  });
-
-  // Aplica (ou renova) restrição de acesso remoto por placa.
-  // Corpo: { placa, horas | ate, motivo, operador }
-  //   horas: número (ex.: 24)              ate: "2026-12-05T18:00" (horário de Brasília) ou ISO com fuso
-  router.post('/bloquear', exigirAdmin, async (req, res) => {
-    const b = req.body || {};
-    const placa = normPlaca(b.placa);
-    const op = String(req.usuarioFila || b.operador || '').trim().slice(0, 60);
-    const mot = String(b.motivo || '').trim().slice(0, 300);
-
-    if (!RE_PLACA.test(placa)) {
-      return res.status(400).json({ erro: 'Placa inválida.' });
-    }
-    if (!op) {
-      return res.status(400).json({ erro: 'Informe o nome do operador.' });
-    }
-    if (mot.length < 3) {
-      return res.status(400).json({ erro: 'Informe o motivo do bloqueio.' });
-    }
-
-    let ate;
-    if (b.ate) {
-      let s = String(b.ate).trim();
-      if (!/(Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
-        s += '-03:00'; // sem fuso informado = horário de Brasília
+      if (verificarMadrugada(chamando)) {
+        renderFilaDividida(listaAgendados, dados);
+        renderStatus(dados);
+        return;
       }
-      ate = new Date(s);
-    } else if (Number.isFinite(Number(b.horas)) && Number(b.horas) > 0) {
-      ate = new Date(Date.now() + Number(b.horas) * 3600 * 1000);
-    }
-    if (!ate || Number.isNaN(ate.getTime())) {
-      return res.status(400).json({ erro: 'Informe "horas" ou uma data/hora válida em "ate".' });
-    }
-    if (ate.getTime() <= Date.now()) {
-      return res.status(400).json({ erro: 'A data/hora do bloqueio precisa estar no futuro.' });
-    }
-    if (ate.getTime() > Date.now() + 365 * 24 * 3600 * 1000) {
-      return res.status(400).json({ erro: 'O bloqueio não pode passar de 1 ano.' });
-    }
 
-    try {
-      await assegurarBanco();
-      const { rows } = await pool.query(
-        `INSERT INTO fila_bloqueios (placa, ate, motivo, criado_por)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (placa) DO UPDATE
-            SET ate = EXCLUDED.ate, motivo = EXCLUDED.motivo,
-                criado_por = EXCLUDED.criado_por, criado_em = now()
-         RETURNING placa, ${fmt('ate', 'DD/MM/YYYY HH24:MI')} AS ate_txt`,
-        [placa, ate.toISOString(), mot, op]
-      );
-      broadcastFilaUpdate('bloqueio', placa);
-      res.json({ ok: true, placa: rows[0].placa, ate: rows[0].ate_txt });
-    } catch (e) {
-      responderErro(res, e, 'fila bloquear');
-    }
-  });
+      renderPrincipal(chamando);
+      renderFilaDividida(listaAgendados, dados);
+      renderStatus(dados);
 
-  // Remove a restrição de acesso remoto da placa
-  router.delete('/bloquear/:placa', exigirAdmin, async (req, res) => {
-    const placa = normPlaca(req.params.placa);
-    if (!RE_PLACA.test(placa)) {
-      return res.status(400).json({ erro: 'Placa inválida.' });
-    }
-    try {
-      await assegurarBanco();
-      const r = await pool.query(`DELETE FROM fila_bloqueios WHERE placa = $1`, [placa]);
-      if (!r.rowCount) {
-        return res.status(404).json({ erro: 'Esta placa não tem bloqueio ativo.' });
+      if (chamando) {
+        esconderTelaEspera();
+        if (ultimoChamadoID !== chamando.id) {
+          ultimoChamadoID = chamando.id;
+          tocarSom('carga');
+        }
+      
+      } else {
+        ultimoChamadoID = null;
+        mostrarTelaEspera();
       }
-      broadcastFilaUpdate('desbloqueio', placa);
-      res.json({ ok: true, placa });
-    } catch (e) {
-      responderErro(res, e, 'fila desbloquear');
     }
-  });
 
-  if (!cfg.monitorKey || !cfg.adminKey) {
-    console.warn('[fila] Defina FILA_MONITOR_KEY e FILA_ADMIN_KEY.');
-  }
+    function dataHojeSP() {
+      var partes = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'America/Sao_Paulo',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).formatToParts(new Date());
+      var data = {};
+      partes.forEach(function (parte) {
+        if (parte.type !== 'literal') data[parte.type] = parte.value;
+      });
+      return data.year + '-' + data.month + '-' + data.day;
+    }
 
-  app.use('/api/fila', router);
-};
+    function renderPrincipal(chamando) {
+      var painel = document.getElementById('painel-principal');
+      if (chamando) {
+        painel.style.display = 'block';
+        var topoChamada = chamando.motorista
+          ? '[!] Chamando: ' + chamando.motorista
+          : 'CHAMANDO AGORA';
+        painel.innerHTML =
+          '<div class="placa-mercosul">' +
+            '<div class="placa-topo">' + topoChamada + '</div>' +
+            '<div class="placa-numero">' + chamando.placa + '</div>' +
+          '</div>' +
+          '<div style="font-size:3rem; color:#f0b429; margin-top:16px;">' + chamando.hora + '</div>' +
+          '<div class="aviso-epi">' +
+            '<div class="aviso-linha">Desligue o motor &bull; Calce as rodas &bull; Entregue as chaves</div>' +
+            '<div class="aviso-linha destaque">[!] USO OBRIGATORIO DE EPIs</div>' +
+          '</div>';
+      } else {
+        painel.style.display = 'none';
+      }
+    }
+
+    function calcularNumeroFila(item, todos) {
+      var doDia = todos.filter(function(a) {
+        return a.data === item.data && a.status !== 'cancelado';
+      }).sort(function(a, b) {
+        if (a.hora !== b.hora) return (a.hora || '').localeCompare(b.hora || '');
+        return (a.id || 0) - (b.id || 0);
+      });
+      var pos = -1;
+      for (var k = 0; k < doDia.length; k++) {
+        if (doDia[k].id === item.id) { pos = k; break; }
+      }
+      if (pos < 0) return '---';
+      var n = String(pos + 1);
+      while (n.length < 3) n = '0' + n;
+      return n;
+    }
+
+    function renderFilaDividida(ativos, todos) {
+      var htmlDescarga = '';
+      var htmlCarga    = '';
+      var primeiroDesc = true;
+      var qtdCarga     = 0;
+
+      for (var i = 0; i < ativos.length; i++) {
+        var item    = ativos[i];
+        var isCarga = (item.tipo_operacao === 'CIF' || item.tipo_operacao === 'FOB');
+        var badges  = badgesProduto(item.produto);
+        var numFila = calcularNumeroFila(item, todos || ativos);
+
+        var classeItem;
+        if (!isCarga && primeiroDesc) { classeItem = 'item-fila primeiro'; primeiroDesc = false; }
+        else { classeItem = 'item-fila ' + (isCarga ? 'tipo-carga' : 'tipo-descarga'); }
+
+        var horaHtml = isCarga
+          ? '<span class="hora-fila-carga">' + item.hora + '<br><small style="font-size:0.75rem;opacity:0.6;">' + item.data.split('-').reverse().join('/') + '</small></span>'
+          : '<span class="hora-fila">'       + item.hora + '<br><small style="font-size:0.75rem;opacity:0.6;">' + item.data.split('-').reverse().join('/') + '</small></span>';
+
+        var card =
+          '<div class="' + classeItem + '">' +
+            '<div class="fila-linha-topo">' +
+              '<span class="placa-fila">' + item.placa + '</span>' + horaHtml +
+            '</div>' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">' +
+              (badges ? '<div>' + badges + '</div>' : '<div></div>') +
+              '<span style="font-size:0.65rem;font-weight:700;color:#888;font-family:monospace;letter-spacing:0.5px;">#' + numFila + '</span>' +
+            '</div>' +
+          '</div>';
+
+        if (isCarga) { htmlCarga += card; qtdCarga++; }
+        else         htmlDescarga += card;
+      }
+
+      document.getElementById('fila-descarga').innerHTML =
+        htmlDescarga || '<div style="color:#444;font-size:0.8rem;margin-top:8px;">Fila vazia</div>';
+      document.getElementById('fila-carga-agendada').innerHTML = htmlCarga;
+      qtdCargaAgendadaTV = qtdCarga;
+      atualizarVazioCargaTV();
+    }
+
+    function renderStatus(dados) {
+      var el = document.getElementById('painel-status');
+      var emOperacao = null;
+      var historico  = [];
+      for (var i = 0; i < dados.length; i++) {
+        if (dados[i].status === 'descarregando' || dados[i].status === 'carregando') emOperacao = dados[i];
+        if (dados[i].status === 'finalizado') historico.push(dados[i]);
+      }
+      historico.sort(function(a, b) { return b.id - a.id; });
+      var ultimos = historico.slice(0, 2);
+
+      var html = '<div style="margin-bottom:15px;border-bottom:1px solid #2a2a2a;padding-bottom:10px;">' +
+                 '<div class="label">Em Operacao</div>';
+      if (emOperacao) {
+        var isCIF  = (emOperacao.tipo_operacao === 'CIF' || emOperacao.tipo_operacao === 'FOB');
+        var bdProd = badgesProduto(emOperacao.produto);
+        html +=
+          '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+            '<span style="font-size:1.8rem;font-weight:700;color:#fff;">' + emOperacao.placa + '</span>' +
+            '<span class="badge ' + (isCIF ? 'badge-carregando' : 'badge-descarregando') + '">' +
+              (isCIF ? 'CARREGANDO' : 'DESCARREGANDO') + '</span>' +
+          '</div>' +
+          (bdProd ? '<div style="margin-top:4px;">' + bdProd + '</div>' : '');
+      } else {
+        html += '<div style="color:#555;font-style:italic;">Vaga disponivel</div>';
+      }
+      html += '</div><div><div class="label">Ultimos Finalizados</div>';
+      for (var k = 0; k < ultimos.length; k++) {
+        html += '<div style="display:flex;justify-content:space-between;margin-bottom:5px;opacity:0.7;">' +
+                '<span>' + ultimos[k].placa + '</span>' +
+                '<span class="badge badge-finalizado">OK</span></div>';
+      }
+      el.innerHTML = html;
+    }
+
+    // TESTE: abra a TV com ?teste=1 e aperte 4 (guichê), 5 (Fila 2) ou 6 (aviso)
+    if (/[?&]teste=1/.test(window.location.search)) {
+      document.addEventListener('keydown', function (e) {
+        var k = e.keyCode;
+        var exemplo = { id: Date.now(), ts: Date.now(), placa: 'ABC1D23', nome: 'Teste', chamadas_guiche: 1, operador: 'Teste' };
+        if (k === 52 || k === 100) mostrarChamada(exemplo, 'guiche');
+        if (k === 53 || k === 101) mostrarChamada(exemplo, 'carga');
+        if (k === 54 || k === 102) {
+          mostrarAvisoTV({ id: Date.now(), tipo: 'atencao', texto: 'Teste de aviso da expedição.', operador: 'teste', restante_ms: 15000 });
+        }
+      });
+    }
+  </script>
+</body>
+</html>
