@@ -82,8 +82,8 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     }
   }
 
-  function broadcastChamadaGuiche(chamada) {
-    const message = `event: guiche-call\ndata: ${JSON.stringify(chamada)}\n\n`;
+  function broadcastChamada(evento, chamada) {
+    const message = `event: ${evento}\ndata: ${JSON.stringify(chamada)}\n\n`;
     for (const client of Array.from(filaSseClients)) {
       if (client.placa && client.placa !== chamada.placa) continue;
       try {
@@ -1058,8 +1058,8 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       const placaAtual = atual.rows[0].placa || null;
       if (placaAtual) {
         broadcastFilaUpdate('status', placaAtual);
-        if (status === 'chamado_guiche' && novo === 'chamado_guiche') {
-          broadcastChamadaGuiche({
+        if (novo === 'chamado_guiche' || novo === 'chamado_carga') {
+          broadcastChamada(novo === 'chamado_carga' ? 'carga-call' : 'guiche-call', {
             id,
             placa: normPlaca(placaAtual),
             nome: atual.rows[0].nome || '',
