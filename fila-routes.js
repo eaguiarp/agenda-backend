@@ -6,6 +6,10 @@
 // Variáveis de ambiente (Railway):
 //   FILA_MONITOR_KEY  chave da TV da portaria (obrigatória)
 //   FILA_ADMIN_KEY    chave da faturista/operadores (obrigatória)
+//   FILA_CD_LAT       latitude do CD  (sem LAT e LNG a trava de localização fica desligada)
+//   FILA_CD_LNG       longitude do CD
+//   FILA_CD_RAIO_M    raio aceito em metros (padrão 300)
+//   FILA_VAGAS_PRESENCIAIS  posições da Fila 1 que exigem presença no CD (padrão 10)
 //
 // Estados de um ciclo (coluna status):
 //   fila_1 / chamado_guiche            aguardando atendimento no guichê
@@ -34,6 +38,10 @@ const cfg = {
   adminKey: process.env.FILA_ADMIN_KEY || '',
   maxPorIp10min: 15,
   desfazerSeg: 195, // 3 min + folga de rede
+  cdLat: parseFloat(process.env.FILA_CD_LAT),
+  cdLng: parseFloat(process.env.FILA_CD_LNG),
+  cdRaioM: Number(process.env.FILA_CD_RAIO_M) || 300,
+  vagasPresenciais: Number(process.env.FILA_VAGAS_PRESENCIAIS) || 10,
 };
 
 function igual(a, b) {
@@ -53,6 +61,46 @@ function ipDe(req) {
 
 const normPlaca = (v) => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 const fmt = (col, f = 'DD/MM HH24:MI') => `to_char(${col} AT TIME ZONE '${TZ}', '${f}')`;
+
+const GEO_ATIVA = Number.isFinite(cfg.cdLat) && Number.isFinite(cfg.cdLng);
+const PRECISAO_MAX_M = 500; // leitura pior que isso não comprova presença
+const TOLERANCIA_MAX_M = 100;
+
+// Erro "de negócio": vira resposta HTTP sem log de falha
+class Recusa extends Error {
+  constructor(status, corpo) {
+    super(corpo.erro || 'Recusado');
+    this.status = status;
+    this.corpo = corpo;
+  }
+}
+
+function distanciaMetros(lat1, lng1, lat2, lng2) {
+  const rad = (g) => (g * Math.PI) / 180;
+  const a = Math.sin(rad(lat2 - lat1) / 2) ** 2 +
+    Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(rad(lng2 - lng1) / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.sqrt(a));
+}
+
+// Lê { lat, lng, precisao } do corpo; devolve null se ausente ou inválido
+function lerLocalizacao(b) {
+  const { lat, lng, precisao } = b;
+  if (![lat, lng, precisao].every((v) => typeof v === 'number' && Number.isFinite(v))) return null;
+  if (Math.abs(lat) > 90 || Math.abs(lng) > 180 || precisao < 0) return null;
+  return { lat, lng, precisao };
+}
+
+// Lança a recusa quando a localização não comprova presença no CD
+function exigirPresenca(loc) {
+  const base = `As ${cfg.vagasPresenciais} primeiras posições da fila só podem ser registradas no CD.`;
+  const recusar = (erro) => { throw new Recusa(403, { erro: `${base} ${erro}`, precisa_localizacao: true }); };
+  if (!loc) recusar('Permita o acesso à localização do celular.');
+  if (loc.precisao > PRECISAO_MAX_M) recusar('Sinal de localização impreciso. Ative o GPS, vá para área aberta e tente de novo.');
+  const d = distanciaMetros(cfg.cdLat, cfg.cdLng, loc.lat, loc.lng);
+  if (d - Math.min(loc.precisao, TOLERANCIA_MAX_M) > cfg.cdRaioM) {
+    recusar(`Você está a cerca de ${d >= 1000 ? (d / 1000).toFixed(1).replace('.', ',') + ' km' : Math.round(d) + ' m'} do CD.`);
+  }
+}
 
 const ORDEM_F1 = 'registrado_em, id';
 const ORDEM_F2 = 'COALESCE(liberado_guiche_em, registrado_em), id';
@@ -114,11 +162,10 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     };
   }
 
-  // Só quem não filtra por placa (TV e painel de gestão) recebe; o PWA do motorista não.
+  // Vai para todos os conectados: TV, painel de gestão e PWA dos motoristas.
   function broadcastAviso(evento, dados) {
     const message = `event: ${evento}\ndata: ${JSON.stringify(dados)}\n\n`;
     for (const client of Array.from(filaSseClients)) {
-      if (client.placa) continue;
       try {
         client.res.write(message);
       } catch (e) {
@@ -483,14 +530,6 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     }
   }
 
-  // Erro "de negócio": vira resposta HTTP sem log de falha
-  class Recusa extends Error {
-    constructor(status, corpo) {
-      super(corpo.erro || 'Recusado');
-      this.status = status;
-      this.corpo = corpo;
-    }
-  }
   function responderErro(res, e, rotulo) {
     if (e instanceof Recusa) {
       return res.status(e.status).json(e.corpo);
@@ -553,8 +592,8 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       })}\n\n`);
     }
 
-    // TV/painel que conectou (ou reconectou) com um aviso no ar: reexibe sem tocar o som
-    if (!placa && avisoAtual && avisoAtual.fim > Date.now()) {
+    // Quem conectou (ou reconectou) com um aviso no ar: reexibe sem tocar o som
+    if (avisoAtual && avisoAtual.fim > Date.now()) {
       res.write(`event: aviso\ndata: ${JSON.stringify({ ...avisoPublico(avisoAtual), replay: true })}\n\n`);
     }
 
@@ -583,6 +622,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     const nome = String(b.nome || '').trim().replace(/\s+/g, ' ').slice(0, 40);
     const pedido = String(b.pedido || '').trim().slice(0, 30);
     const deviceToken = String(b.device_token || '').slice(0, 80) || null;
+    const loc = lerLocalizacao(b);
 
     if (!RE_PLACA.test(placa)) {
       return res.status(400).json({ erro: 'Placa inválida. Exemplos: ABC1234 ou ABC1D23.' });
@@ -621,16 +661,27 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
             bloqueado_remoto: true,
           });
         }
+        if (GEO_ATIVA) {
+          // trava global: duas placas ao mesmo tempo não disputam a mesma vaga
+          await client.query(`SELECT pg_advisory_xact_lock(hashtext('fila:vagas'))`);
+          const f1 = await client.query(
+            `SELECT count(*)::int AS n FROM fila_motoristas WHERE status = ANY($1::text[])`,
+            [FILA1]
+          );
+          if (f1.rows[0].n < cfg.vagasPresenciais) exigirPresenca(loc);
+        }
         const rel = await infoRelogio();
         const ins = await client.query(
           `INSERT INTO fila_motoristas
-             (data_fila, placa, nome, pedido, ip, user_agent, device_token, status)
-           VALUES ($1::date, $2, $3, $4, $5, $6, $7, 'fila_1')
+             (data_fila, placa, nome, pedido, ip, user_agent, device_token, status, lat, lng)
+           VALUES ($1::date, $2, $3, $4, $5, $6, $7, 'fila_1', $8, $9)
            RETURNING id`,
           [
             rel.hoje, placa, nome, pedido, ipDe(req),
             String(req.headers['user-agent'] || '').slice(0, 300),
             deviceToken,
+            loc ? loc.lat : null,
+            loc ? loc.lng : null,
           ]
         );
         await logar(client, ins.rows[0].id, null, 'fila_1', 'Entrada pelo PWA', 'motorista');
@@ -1267,6 +1318,10 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       responderErro(res, e, 'fila desbloquear');
     }
   });
+
+  if (!GEO_ATIVA) {
+    console.warn('[fila] FILA_CD_LAT/FILA_CD_LNG ausentes: trava de localização DESLIGADA.');
+  }
 
   if (!cfg.monitorKey || !cfg.adminKey) {
     console.warn('[fila] Defina FILA_MONITOR_KEY e FILA_ADMIN_KEY.');
