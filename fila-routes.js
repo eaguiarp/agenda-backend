@@ -12,6 +12,9 @@
 //   FILA_CD_LNG       longitude do CD
 //   FILA_CD_RAIO_M    raio aceito em metros (padrão 300)
 //   FILA_VAGAS_PRESENCIAIS  posições da Fila 1 que exigem presença no CD (padrão 10)
+//   FILA_COOLDOWN_MINUTOS  intervalo entre saídas consecutivas da mesma placa (padrão 45)
+//   FILA_CHAMADA_JANELA_SEG  prazo para comparecer após uma chamada (padrão 120)
+//   FILA_SALDO_MARGEM_PALETES  margem de segurança para o farol (padrão 1)
 //
 // Estados de um ciclo (coluna status):
 //   fila_1 / chamado_guiche            aguardando atendimento no guichê
@@ -41,6 +44,15 @@ const ESPERA = [...FILA1, ...FILA2];
 const ABERTOS = [...ESPERA, 'carregando', 'carregado'];
 const STATUS_VALIDOS = [...ABERTOS, 'entrega_concluida', 'ausente', 'cancelado'];
 const STATUS_COM_MOTIVO = ['ausente', 'cancelado'];
+const PRODUTOS = [
+  { codigo: 'CPIII-32', apelido: 'CSN CP3' },
+  { codigo: 'CPII-F-MA', apelido: 'Mauá' },
+  { codigo: 'CPII-E-32', apelido: 'CP2-E' },
+  { codigo: 'CPII-F25-MA', apelido: 'Mauázinho' },
+  { codigo: 'CPV', apelido: 'CP5' },
+];
+const CODIGOS_PRODUTO = new Set(PRODUTOS.map((p) => p.codigo));
+const ATIVOS_COM_RESERVA = [...ESPERA, 'carregando'];
 
 const cfg = {
   monitorKey: process.env.FILA_MONITOR_KEY || '',
@@ -51,6 +63,12 @@ const cfg = {
   cdLng: parseFloat(process.env.FILA_CD_LNG),
   cdRaioM: Number(process.env.FILA_CD_RAIO_M) || 300,
   vagasPresenciais: Number(process.env.FILA_VAGAS_PRESENCIAIS) || 10,
+  cooldownMinutos: Number.isFinite(Number(process.env.FILA_COOLDOWN_MINUTOS))
+    ? Math.max(0, Number(process.env.FILA_COOLDOWN_MINUTOS)) : 45,
+  chamadaJanelaSeg: Number.isFinite(Number(process.env.FILA_CHAMADA_JANELA_SEG))
+    ? Math.max(10, Number(process.env.FILA_CHAMADA_JANELA_SEG)) : 120,
+  saldoMargemPaletes: Number.isFinite(Number(process.env.FILA_SALDO_MARGEM_PALETES))
+    ? Math.max(0, Number(process.env.FILA_SALDO_MARGEM_PALETES)) : 1,
 };
 
 function igual(a, b) {
@@ -134,27 +152,35 @@ function endpointValido(v) {
   }
 }
 
-const ORDEM_F1 = 'registrado_em, id';
+const ORDEM_F1 = 'COALESCE(prioridade_em, registrado_em), id';
 const ORDEM_F2 = 'COALESCE(liberado_guiche_em, registrado_em), id';
 
 module.exports = function montarFila(app, pool, verificarAcesso) {
   const router = express.Router();
   const filaSseClients = new Set();
 
-  function broadcastFilaUpdate(type, placa) {
+  async function broadcastFilaUpdate(type, placa) {
     const placaNormalizada = placa ? normPlaca(placa) : null;
-    const payload = JSON.stringify({
+    const base = {
       type,
       placa: placaNormalizada,
       ts: Date.now()
-    });
-    const message = `event: fila-update\ndata: ${payload}\n\n`;
+    };
 
     for (const client of Array.from(filaSseClients)) {
       if (placaNormalizada && client.placa && client.placa !== placaNormalizada) continue;
       try {
-        client.res.write(message);
+        const payload = { ...base };
+        if (client.placa) {
+          const estado = await montarEstado(pool, client.placa);
+          payload.pulos = estado.pulos;
+          payload.posicao = estado.posicao;
+          payload.farol = estado.farol;
+          payload.cooldown_restante_ms = estado.cooldown_restante_ms;
+        }
+        client.res.write(`event: fila-update\ndata: ${JSON.stringify(payload)}\n\n`);
       } catch (e) {
+        console.error('fila SSE update', e);
         clearInterval(client.heartbeat);
         filaSseClients.delete(client);
         client.res.end();
@@ -295,16 +321,74 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       ALTER TABLE fila_motoristas
         ADD COLUMN IF NOT EXISTS pedido varchar(30),
         ADD COLUMN IF NOT EXISTS device_token varchar(80),
+        ADD COLUMN IF NOT EXISTS device_id varchar(80),
+        ADD COLUMN IF NOT EXISTS justificativa_terceiro varchar(300),
+        ADD COLUMN IF NOT EXISTS origem_cadastro varchar(30),
         ADD COLUMN IF NOT EXISTS produto text,
+        ADD COLUMN IF NOT EXISTS produto_codigo varchar(24),
+        ADD COLUMN IF NOT EXISTS quantidade_paletes integer,
         ADD COLUMN IF NOT EXISTS transportadora text,
         ADD COLUMN IF NOT EXISTS nota_fiscal text,
         ADD COLUMN IF NOT EXISTS quantidade text,
         ADD COLUMN IF NOT EXISTS chamadas_guiche int NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS chamada_count int NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS ultima_chamada_em timestamptz,
+        ADD COLUMN IF NOT EXISTS prioridade_em timestamptz,
         ADD COLUMN IF NOT EXISTS liberado_guiche_em timestamptz,
         ADD COLUMN IF NOT EXISTS carregado_em timestamptz,
+        ADD COLUMN IF NOT EXISTS saida_em timestamptz,
         ADD COLUMN IF NOT EXISTS entrega_concluida_em timestamptz,
         ADD COLUMN IF NOT EXISTS duracao_minutos int,
         ADD COLUMN IF NOT EXISTS alerta_tempo varchar(10)
+    `);
+    await pool.query(`
+      ALTER TABLE fila_log
+        ADD COLUMN IF NOT EXISTS justificativa_terceiro varchar(300),
+        ADD COLUMN IF NOT EXISTS origem_cadastro varchar(30)
+    `);
+    await pool.query(`
+      UPDATE fila_motoristas
+         SET chamada_count = LEAST(3, GREATEST(chamada_count, chamadas_guiche)),
+             chamadas_guiche = LEAST(3, GREATEST(chamada_count, chamadas_guiche)),
+             device_id = COALESCE(device_id, device_token),
+             prioridade_em = COALESCE(prioridade_em, registrado_em),
+             saida_em = COALESCE(saida_em, carregado_em),
+             ultima_chamada_em = COALESCE(
+               ultima_chamada_em,
+               CASE WHEN status IN ('chamado', 'chamado_guiche') THEN status_alterado_em ELSE NULL END
+             )
+       WHERE chamada_count <> LEAST(3, GREATEST(chamada_count, chamadas_guiche))
+          OR chamadas_guiche <> LEAST(3, GREATEST(chamada_count, chamadas_guiche))
+          OR (device_id IS NULL AND device_token IS NOT NULL)
+          OR prioridade_em IS NULL OR (saida_em IS NULL AND carregado_em IS NOT NULL)
+          OR (status IN ('chamado', 'chamado_guiche') AND ultima_chamada_em IS NULL)
+    `);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS fila_saldos (
+        produto_codigo varchar(24) PRIMARY KEY,
+        saldo_paletes integer NOT NULL DEFAULT 0 CHECK (saldo_paletes >= 0),
+        atualizado_em timestamptz NOT NULL DEFAULT now(),
+        atualizado_por varchar(60)
+      )
+    `);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS fila_saldos_log (
+        id BIGSERIAL PRIMARY KEY,
+        produto_codigo varchar(24) NOT NULL,
+        saldo_anterior integer NOT NULL,
+        saldo_novo integer NOT NULL,
+        operador varchar(60) NOT NULL,
+        em timestamptz NOT NULL DEFAULT now()
+      )
+    `);
+    await pool.query(`
+      INSERT INTO fila_saldos (produto_codigo, saldo_paletes)
+      SELECT unnest($1::varchar[]), 0
+      ON CONFLICT (produto_codigo) DO NOTHING
+    `, [PRODUTOS.map((p) => p.codigo)]);
+    await pool.query(`
+      CREATE INDEX IF NOT EXISTS idx_fila_produto_status
+        ON fila_motoristas (produto_codigo, status, prioridade_em, registrado_em)
     `);
 
     // Bloqueio de acesso remoto é por PLACA (vale mesmo sem ciclo aberto)
@@ -442,6 +526,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       rel.dia_semana === 6 && (rel.hora > 12 || rel.hora === 12 && rel.minuto >= 1);
     const client = await pool.connect();
     let placasEncerradas = [];
+    let placasNoShow = [];
     try {
       await client.query('BEGIN');
 
@@ -473,6 +558,41 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         placasEncerradas = encerradas.rows.map((r) => r.placa);
       }
 
+      const expiradas = await client.query(`
+        WITH alvo AS (
+          SELECT id, placa, status AS anterior, chamada_count
+            FROM fila_motoristas
+           WHERE status = 'chamado_guiche'
+             AND ultima_chamada_em <= now() - ($1 * interval '1 second')
+           FOR UPDATE SKIP LOCKED
+        ), upd AS (
+          UPDATE fila_motoristas f
+             SET status = CASE WHEN alvo.chamada_count >= 3 THEN 'ausente' ELSE 'fila_1' END,
+                 prioridade_em = CASE WHEN alvo.chamada_count >= 3 THEN prioridade_em ELSE now() END,
+                 motivo = CASE WHEN alvo.chamada_count >= 3
+                               THEN '3 chamadas no guichê sem comparecimento'
+                               ELSE 'Sem atendimento à chamada ' || alvo.chamada_count || '/3; posição movida ao fim da fila'
+                          END,
+                 status_alterado_em = now(),
+                 status_alterado_por = 'sistema'
+            FROM alvo
+           WHERE f.id = alvo.id
+          RETURNING f.id, f.placa, alvo.anterior, f.status, alvo.chamada_count, f.motivo
+        ), logs AS (
+          INSERT INTO fila_log (fila_id, status_anterior, status_novo, motivo, operador)
+          SELECT id, anterior, status,
+                 CASE WHEN status = 'ausente'
+                      THEN 'No-show da chamada ' || chamada_count || '/3; motorista marcado como ausente'
+                      ELSE 'No-show da chamada ' || chamada_count || '/3; motorista movido ao fim da fila'
+                  END,
+                 'sistema'
+            FROM upd
+          RETURNING fila_id
+        )
+        SELECT upd.placa, upd.status FROM upd JOIN logs ON logs.fila_id = upd.id
+      `, [cfg.chamadaJanelaSeg]);
+      placasNoShow = expiradas.rows;
+
       await client.query('COMMIT');
     } catch (e) {
       await client.query('ROLLBACK').catch(() => {});
@@ -480,7 +600,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     } finally {
       client.release();
     }
-    return placasEncerradas;
+    return { placasEncerradas, placasNoShow };
   }
 
   // Executa a verificação no máximo a cada 15s.
@@ -492,23 +612,53 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     }
     if (!cicloPromise) {
       cicloPromise = executarCiclo()
-        .then((placasEncerradas) => {
+        .then(({ placasEncerradas, placasNoShow }) => {
           cicloUltimo = Date.now();
           for (const placa of placasEncerradas) broadcastFilaUpdate('fechamento-semanal', placa);
+          for (const item of placasNoShow) {
+            broadcastFilaUpdate('no-show', item.placa);
+            if (item.status === 'ausente') {
+              pushDaPlaca(normPlaca(item.placa), {
+                titulo: 'Chamada encerrada',
+                corpo: 'Você não compareceu após 3 chamadas e foi marcado como ausente.',
+                tag: 'fila-no-show'
+              });
+            }
+          }
         })
         .finally(() => { cicloPromise = null; });
     }
     return cicloPromise;
   }
 
+  function listarCompromissos(db, produtoCodigo) {
+    return db.query(`
+      SELECT id, quantidade_paletes, status
+        FROM fila_motoristas
+       WHERE produto_codigo = $1 AND status = ANY($2::text[])
+       ORDER BY CASE
+                  WHEN status = 'carregando' THEN 0
+                  WHEN status = ANY($3::text[]) THEN 1
+                  ELSE 2
+                END,
+                CASE WHEN status = ANY($3::text[])
+                     THEN COALESCE(liberado_guiche_em, registrado_em)
+                     ELSE COALESCE(prioridade_em, registrado_em)
+                 END,
+                id
+    `, [produtoCodigo, ATIVOS_COM_RESERVA, FILA2]);
+  }
+
   // ---------- ESTADO DA PLACA (contrato do PWA) ----------
 
   async function montarEstado(db, placa) {
     const { rows } = await db.query(`
-      SELECT id, placa, nome, pedido, status, chamadas_guiche,
+      SELECT id, placa, nome, pedido, status, chamadas_guiche, chamada_count,
+             ultima_chamada_em, produto_codigo, quantidade_paletes,
              ${fmt('registrado_em')} AS registrado_txt,
              ${fmt('liberado_guiche_em')} AS liberado_txt,
-             ${fmt('carregado_em')} AS carregado_txt
+             ${fmt('carregado_em')} AS carregado_txt,
+             (EXTRACT(EPOCH FROM ultima_chamada_em) * 1000)::bigint AS ultima_chamada_ts
         FROM fila_motoristas
        WHERE placa = $1 AND status = ANY($2::text[])
        ORDER BY id DESC
@@ -516,11 +666,39 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     `, [placa, ABERTOS]);
 
     if (!rows.length) {
+      const espera = await db.query(`
+        SELECT
+          GREATEST(0, CEIL(EXTRACT(EPOCH FROM (
+            COALESCE(saida_em, carregado_em, entrega_concluida_em)
+            + ($2 * interval '1 minute') - now()
+          )) * 1000)::bigint) AS cooldown_restante_ms,
+          (EXTRACT(EPOCH FROM (
+            COALESCE(saida_em, carregado_em, entrega_concluida_em)
+            + ($2 * interval '1 minute')
+          )) * 1000)::bigint AS cooldown_ate_ts,
+          (status = 'entrega_concluida'
+            AND status_alterado_por = 'motorista'
+            AND entrega_concluida_em > now() - ($3 * interval '1 second')) AS pode_desfazer,
+          CASE WHEN status = 'entrega_concluida' AND entrega_concluida_em IS NOT NULL
+                 THEN (EXTRACT(EPOCH FROM (entrega_concluida_em + ($3 * interval '1 second'))) * 1000)::bigint
+                 ELSE NULL
+            END AS pode_desfazer_ate_ts
+        FROM fila_motoristas
+        WHERE placa = $1 AND status IN ('carregado', 'entrega_concluida')
+          AND COALESCE(saida_em, carregado_em, entrega_concluida_em)
+              + ($2 * interval '1 minute') > now()
+        ORDER BY id DESC
+        LIMIT 1
+      `, [placa, cfg.cooldownMinutos, cfg.desfazerSeg]);
       const b = await db.query(`
         SELECT motivo, ${fmt('ate')} AS ate_txt
           FROM fila_bloqueios
          WHERE placa = $1 AND ate > now()
       `, [placa]);
+      const encerramento = await db.query(
+        `SELECT status, motivo FROM fila_motoristas WHERE placa = $1 ORDER BY id DESC LIMIT 1`,
+        [placa]
+      );
       const bloqueado = b.rowCount > 0;
       return {
         status: 'vazio',
@@ -530,6 +708,18 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         posicao: null,
         previsao_minutos: null,
         chamadas_guiche: 0,
+        chamada_count: 0,
+        pulos: 0,
+        cooldown_ativo: espera.rowCount > 0,
+        cooldown_restante_ms: espera.rowCount ? Number(espera.rows[0].cooldown_restante_ms) : 0,
+        cooldown_ate_ts: espera.rowCount ? Number(espera.rows[0].cooldown_ate_ts) : null,
+        pode_desfazer: espera.rowCount ? espera.rows[0].pode_desfazer : false,
+        pode_desfazer_ate_ts: espera.rowCount && espera.rows[0].pode_desfazer_ate_ts
+          ? Number(espera.rows[0].pode_desfazer_ate_ts) : null,
+        janela_chamada_seg: cfg.chamadaJanelaSeg,
+        farol: null,
+        ultimo_status: encerramento.rowCount ? encerramento.rows[0].status : null,
+        ultimo_motivo: encerramento.rowCount ? encerramento.rows[0].motivo : null,
         registrado_em: null,
         liberado_guiche_em: null,
         carregado_em: null,
@@ -546,6 +736,8 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
 
     let posicao = null;
     let previsao = null;
+    let pulos = 0;
+    let farol = null;
     if (naFila1 || naFila2) {
       const p = await db.query(`
         SELECT pos FROM (
@@ -570,6 +762,35 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
           previsao = Math.max(1, Math.round(posicao * media));
         }
       }
+
+      const pulosQuery = await db.query(`
+        SELECT count(*)::int AS total
+          FROM fila_log l
+          JOIN fila_motoristas f ON f.id = l.fila_id
+         WHERE f.id <> $1
+           AND f.registrado_em <= (
+             SELECT registrado_em FROM fila_motoristas WHERE id = $1
+           )
+           AND l.em >= (
+             SELECT registrado_em FROM fila_motoristas WHERE id = $1
+           )
+           AND l.motivo LIKE 'No-show da chamada %'
+      `, [r.id]);
+      pulos = pulosQuery.rows[0].total;
+
+      if (r.produto_codigo && r.quantidade_paletes != null && CODIGOS_PRODUTO.has(r.produto_codigo)) {
+        const [saldo, compromissos] = await Promise.all([
+          db.query(`SELECT saldo_paletes FROM fila_saldos WHERE produto_codigo = $1`, [r.produto_codigo]),
+          listarCompromissos(db, r.produto_codigo)
+        ]);
+        let comprometido = 0;
+        for (const item of compromissos.rows) {
+          comprometido += Number(item.quantidade_paletes) || 0;
+          if (item.id === r.id) break;
+        }
+        const disponivel = saldo.rowCount ? Number(saldo.rows[0].saldo_paletes) : 0;
+        farol = disponivel - comprometido >= cfg.saldoMargemPaletes ? 'verde' : 'amarelo';
+      }
     }
 
     return {
@@ -579,7 +800,16 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       pedido: r.pedido,
       posicao,
       previsao_minutos: previsao,
-      chamadas_guiche: r.chamadas_guiche,
+      chamadas_guiche: r.chamada_count,
+      chamada_count: r.chamada_count,
+      ultima_chamada_ts: r.ultima_chamada_ts ? Number(r.ultima_chamada_ts) : null,
+      janela_chamada_seg: cfg.chamadaJanelaSeg,
+      pulos,
+      produto_codigo: r.produto_codigo,
+      quantidade_paletes: r.quantidade_paletes,
+      farol,
+      cooldown_ativo: false,
+      cooldown_restante_ms: 0,
       registrado_em: r.registrado_txt,
       liberado_guiche_em: r.liberado_txt,
       carregado_em: r.carregado_txt,
@@ -588,11 +818,16 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     };
   }
 
-  async function logar(client, id, anterior, novo, motivo, operador) {
+  async function logar(client, id, anterior, novo, motivo, operador, cadastro) {
     await client.query(
-      `INSERT INTO fila_log (fila_id, status_anterior, status_novo, motivo, operador)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [id, anterior, novo, motivo || null, operador]
+      `INSERT INTO fila_log
+         (fila_id, status_anterior, status_novo, motivo, operador, justificativa_terceiro, origem_cadastro)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [
+        id, anterior, novo, motivo || null, operador,
+        cadastro && cadastro.justificativa_terceiro || null,
+        cadastro && cadastro.origem_cadastro || null,
+      ]
     );
   }
 
@@ -630,6 +865,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     }
 
     let chamadaRecente = null;
+    let estadoInicial = null;
     if (!placa) {
       try {
         await assegurarBanco();
@@ -646,6 +882,14 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         chamadaRecente = resultado.rows[0] || null;
       } catch (e) {
         responderErro(res, e, 'fila eventos');
+        return;
+      }
+    } else {
+      try {
+        await processarCiclo();
+        estadoInicial = await montarEstado(pool, placa);
+      } catch (e) {
+        responderErro(res, e, 'fila eventos motorista');
         return;
       }
     }
@@ -667,6 +911,18 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       }
     }, 15000);
     filaSseClients.add(client);
+
+    if (estadoInicial) {
+      res.write(`event: fila-update\ndata: ${JSON.stringify({
+        type: 'estado',
+        placa,
+        ts: Date.now(),
+        pulos: estadoInicial.pulos,
+        posicao: estadoInicial.posicao,
+        farol: estadoInicial.farol,
+        cooldown_restante_ms: estadoInicial.cooldown_restante_ms
+      })}\n\n`);
+    }
 
     if (chamadaRecente) {
       res.write(`event: guiche-call\ndata: ${JSON.stringify({
@@ -761,7 +1017,11 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     const placa = normPlaca(b.placa);
     const nome = String(b.nome || '').trim().replace(/\s+/g, ' ').slice(0, 40);
     const pedido = String(b.pedido || '').trim().slice(0, 30);
-    const deviceToken = String(b.device_token || '').slice(0, 80) || null;
+    const deviceId = String(b.device_id || b.device_token || '').trim().slice(0, 80) || null;
+    const justificativaTerceiro = String(b.justificativa_terceiro || '').trim().replace(/\s+/g, ' ').slice(0, 300);
+    const celularTerceiro = b.celular_terceiro === true;
+    const produtoCodigo = String(b.produto_codigo || '').trim().toUpperCase();
+    const quantidadePaletes = Number(b.quantidade_paletes);
     const loc = lerLocalizacao(b);
 
     if (!RE_PLACA.test(placa)) {
@@ -772,6 +1032,15 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     }
     if (!/^[A-Za-z0-9./-]{3,30}$/.test(pedido)) {
       return res.status(400).json({ erro: 'Informe o número do pedido.' });
+    }
+    if (!deviceId || !/^[A-Za-z0-9._:-]{8,80}$/.test(deviceId)) {
+      return res.status(400).json({ erro: 'Identificador do aparelho inválido. Recarregue o app e tente novamente.' });
+    }
+    if (!CODIGOS_PRODUTO.has(produtoCodigo)) {
+      return res.status(400).json({ erro: 'Selecione um produto válido.' });
+    }
+    if (!Number.isSafeInteger(quantidadePaletes) || quantidadePaletes < 1 || quantidadePaletes > 500) {
+      return res.status(400).json({ erro: 'Informe a quantidade de paletes (de 1 a 500).' });
     }
 
     try {
@@ -792,6 +1061,14 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
 
       await comTravaDaPlaca(placa, async (client) => {
         const atual = await montarEstado(client, placa);
+        if (atual.cooldown_ativo) {
+          throw new Recusa(429, {
+            erro: 'Esta placa ainda está no intervalo obrigatório após a saída.',
+            cooldown_ativo: true,
+            cooldown_restante_ms: atual.cooldown_restante_ms,
+            cooldown_ate_ts: atual.cooldown_ate_ts,
+          });
+        }
         if (atual.status !== 'vazio') {
           throw new Recusa(409, { erro: `A placa ${placa} já tem um ciclo em andamento.`, estado_atual: atual });
         }
@@ -810,21 +1087,49 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
           );
           if (f1.rows[0].n < cfg.vagasPresenciais) exigirPresenca(loc);
         }
+        const historico = await client.query(
+          `SELECT device_id FROM fila_motoristas
+            WHERE placa = $1 AND device_id IS NOT NULL
+            ORDER BY id DESC LIMIT 1`,
+          [placa]
+        );
+        const celularDeTerceiro = celularTerceiro ||
+          Boolean(historico.rowCount && historico.rows[0].device_id !== deviceId);
+        if (celularDeTerceiro && justificativaTerceiro.length < 5) {
+          throw new Recusa(400, {
+            erro: 'Informe uma justificativa (mínimo 5 caracteres) para cadastrar usando celular de terceiros.',
+            exige_justificativa_terceiro: true,
+          });
+        }
         const rel = await infoRelogio();
         const ins = await client.query(
           `INSERT INTO fila_motoristas
-             (data_fila, placa, nome, pedido, ip, user_agent, device_token, status, lat, lng)
-           VALUES ($1::date, $2, $3, $4, $5, $6, $7, 'fila_1', $8, $9)
+             (data_fila, placa, nome, pedido, ip, user_agent, device_token, device_id,
+              justificativa_terceiro, origem_cadastro, produto_codigo, quantidade_paletes,
+              prioridade_em, status, lat, lng)
+           VALUES ($1::date, $2, $3, $4, $5, $6, $7, $7, $8, $9, $10, $11, now(), 'fila_1', $12, $13)
            RETURNING id`,
           [
             rel.hoje, placa, nome, pedido, ipDe(req),
             String(req.headers['user-agent'] || '').slice(0, 300),
-            deviceToken,
+            deviceId,
+            celularDeTerceiro ? justificativaTerceiro : null,
+            celularDeTerceiro ? 'celular_terceiro' : 'celular_proprio',
+            produtoCodigo,
+            quantidadePaletes,
             loc ? loc.lat : null,
             loc ? loc.lng : null,
           ]
         );
-        await logar(client, ins.rows[0].id, null, 'fila_1', 'Entrada pelo PWA', 'motorista');
+        await logar(
+          client, ins.rows[0].id, null, 'fila_1',
+          celularDeTerceiro ? 'Entrada pelo PWA usando celular de terceiros' : 'Entrada pelo PWA',
+          'motorista',
+          {
+            justificativa_terceiro: celularDeTerceiro ? justificativaTerceiro : null,
+            origem_cadastro: celularDeTerceiro ? 'celular_terceiro' : 'celular_proprio',
+          }
+        );
         await client.query(`DELETE FROM fila_push WHERE placa = $1`, [placa]);
       });
 
@@ -895,6 +1200,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
           `UPDATE fila_motoristas
               SET status = 'entrega_concluida',
                   entrega_concluida_em = now(),
+                  saida_em = COALESCE(saida_em, now()),
                   duracao_minutos = CASE WHEN carregado_em IS NULL THEN NULL
                                          ELSE round(extract(epoch FROM (now() - carregado_em)) / 60)::int END,
                   alerta_tempo = CASE
@@ -918,7 +1224,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         );
       });
       broadcastFilaUpdate('finalizar-entrega', placa);
-      res.json({ ok: true, status: 'vazio', placa });
+      res.json({ ok: true, ...await montarEstado(pool, placa) });
     } catch (e) {
       responderErro(res, e, 'fila finalizar-entrega');
     }
@@ -1113,12 +1419,89 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     }
   });
 
+  router.get('/saldo', exigirAdmin, async (req, res) => {
+    try {
+      await assegurarBanco();
+      const resultado = await pool.query(`
+        SELECT p.codigo, p.apelido, COALESCE(s.saldo_paletes, 0)::int AS saldo_paletes,
+               s.atualizado_em, s.atualizado_por,
+               COALESCE((
+                 SELECT sum(f.quantidade_paletes)
+                   FROM fila_motoristas f
+                  WHERE f.produto_codigo = p.codigo AND f.status = ANY($3::text[])
+               ), 0)::int AS comprometido_paletes
+          FROM unnest($1::varchar[], $2::varchar[]) AS p(codigo, apelido)
+          LEFT JOIN fila_saldos s ON s.produto_codigo = p.codigo
+         ORDER BY p.codigo
+      `, [PRODUTOS.map((p) => p.codigo), PRODUTOS.map((p) => p.apelido), ATIVOS_COM_RESERVA]);
+      res.json({ itens: resultado.rows });
+    } catch (e) {
+      responderErro(res, e, 'fila saldo get');
+    }
+  });
+
+  router.put('/saldo/:codigo', exigirAdmin, async (req, res) => {
+    const codigo = String(req.params.codigo || '').trim().toUpperCase();
+    const saldoNovo = Number(req.body && req.body.saldo_paletes);
+    const operador = String(req.usuarioFila || (req.body && req.body.operador) || '').trim().slice(0, 60);
+    if (!CODIGOS_PRODUTO.has(codigo)) {
+      return res.status(400).json({ erro: 'Produto inválido.' });
+    }
+    if (!Number.isSafeInteger(saldoNovo) || saldoNovo < 0 || saldoNovo > 1000000) {
+      return res.status(400).json({ erro: 'O saldo deve ser um número inteiro entre 0 e 1.000.000 paletes.' });
+    }
+    if (!operador) {
+      return res.status(400).json({ erro: 'Informe o nome do operador.' });
+    }
+
+    let client;
+    try {
+      await assegurarBanco();
+      client = await pool.connect();
+      await client.query('BEGIN');
+      await client.query(
+        `SELECT pg_advisory_xact_lock(hashtext($1))`,
+        ['fila:saldo:' + codigo]
+      );
+      const atual = await client.query(
+        `SELECT saldo_paletes FROM fila_saldos WHERE produto_codigo = $1 FOR UPDATE`,
+        [codigo]
+      );
+      const saldoAnterior = atual.rowCount ? Number(atual.rows[0].saldo_paletes) : 0;
+      const novo = await client.query(
+        `INSERT INTO fila_saldos (produto_codigo, saldo_paletes, atualizado_em, atualizado_por)
+         VALUES ($1, $2, now(), $3)
+         ON CONFLICT (produto_codigo) DO UPDATE
+           SET saldo_paletes = EXCLUDED.saldo_paletes,
+               atualizado_em = now(), atualizado_por = EXCLUDED.atualizado_por
+         RETURNING saldo_paletes, atualizado_em, atualizado_por`,
+        [codigo, saldoNovo, operador]
+      );
+      await client.query(
+        `INSERT INTO fila_saldos_log (produto_codigo, saldo_anterior, saldo_novo, operador)
+         VALUES ($1, $2, $3, $4)`,
+        [codigo, saldoAnterior, saldoNovo, operador]
+      );
+      await client.query('COMMIT');
+      broadcastFilaUpdate('saldo', null);
+      res.json({ ok: true, codigo, ...novo.rows[0] });
+    } catch (e) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
+      responderErro(res, e, 'fila saldo put');
+    } finally {
+      if (client) client.release();
+    }
+  });
+
   router.get('/lista', exigirAdmin, async (req, res) => {
     try {
       await processarCiclo();
       const data = /^\d{4}-\d{2}-\d{2}$/.test(req.query.data || '') ? req.query.data : null;
       const { rows } = await pool.query(
-        `SELECT id, placa, nome, pedido, status, motivo, chamadas_guiche,
+        `SELECT id, placa, nome, pedido, status, motivo,
+                chamada_count AS chamadas_guiche, chamada_count, ultima_chamada_em,
+                (EXTRACT(EPOCH FROM ultima_chamada_em) * 1000)::bigint AS ultima_chamada_ts,
+                produto_codigo, quantidade_paletes, justificativa_terceiro, origem_cadastro,
                 ${fmt('registrado_em', 'HH24:MI:SS')} AS hora,
                 ${fmt('registrado_em', 'DD/MM/YYYY HH24:MI:SS')} AS registrado_txt,
                 ${fmt('liberado_guiche_em', 'HH24:MI:SS')} AS liberado_hora,
@@ -1144,6 +1527,42 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
                    id`,
         [data, ABERTOS, FILA1, FILA2_ATIVOS]
       );
+      const [saldos, compromissos] = await Promise.all([
+        pool.query(`SELECT produto_codigo, saldo_paletes FROM fila_saldos`),
+        pool.query(`
+          SELECT id, produto_codigo, quantidade_paletes, status
+            FROM fila_motoristas
+           WHERE produto_codigo = ANY($1::varchar[]) AND status = ANY($2::text[])
+           ORDER BY produto_codigo,
+                    CASE
+                      WHEN status = 'carregando' THEN 0
+                      WHEN status = ANY($3::text[]) THEN 1
+                      ELSE 2
+                    END,
+                    CASE WHEN status = ANY($3::text[])
+                         THEN COALESCE(liberado_guiche_em, registrado_em)
+                         ELSE COALESCE(prioridade_em, registrado_em)
+                     END,
+                    id
+        `, [PRODUTOS.map((p) => p.codigo), ATIVOS_COM_RESERVA, FILA2])
+      ]);
+      const saldoPorProduto = new Map(
+        saldos.rows.map((item) => [item.produto_codigo, Number(item.saldo_paletes)])
+      );
+      const comprometidoPorProduto = new Map();
+      const farolPorId = new Map();
+      for (const item of compromissos.rows) {
+        if (item.quantidade_paletes == null) continue;
+        const quantidade = Number(item.quantidade_paletes) || 0;
+        const acumulado = (comprometidoPorProduto.get(item.produto_codigo) || 0) + quantidade;
+        const saldo = saldoPorProduto.get(item.produto_codigo) || 0;
+        farolPorId.set(
+          item.id,
+          saldo - acumulado >= cfg.saldoMargemPaletes ? 'verde' : 'amarelo'
+        );
+        comprometidoPorProduto.set(item.produto_codigo, acumulado);
+      }
+      rows.forEach((item) => { item.farol = farolPorId.get(item.id) || null; });
       const d = await pool.query(
         `SELECT to_char(COALESCE($1::date, (now() AT TIME ZONE '${TZ}')::date), 'DD/MM/YYYY') AS data_txt,
                 to_char(now() AT TIME ZONE '${TZ}', 'DD/MM/YYYY HH24:MI:SS') AS emitido_em`,
@@ -1152,6 +1571,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       res.json({
         data: d.rows[0].data_txt,
         emitido_em: d.rows[0].emitido_em,
+        janela_chamada_seg: cfg.chamadaJanelaSeg,
         total: rows.length,
         itens: rows,
       });
@@ -1174,8 +1594,8 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
   };
 
   // Regras:
-  //   chamado_guiche: soma 1 em chamadas_guiche (1/3, 2/3, 3/3). Se a placa já recebeu as 3
-  //                   chamadas e o faturista chama de novo (sem comparecimento), cai para 'ausente'.
+  //   chamado_guiche: soma 1 em chamada_count e inicia o prazo; os dois primeiros no-shows
+  //                   voltam ao fim da Fila 1, o terceiro encerra como ausente.
   //   fila_2:         grava liberado_guiche_em (só na primeira vez)
   //   carregado:      grava carregado_em (some da TV)
   router.post('/:id/status', exigirAdmin, async (req, res) => {
@@ -1201,7 +1621,9 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       await assegurarBanco();
       await client.query('BEGIN');
       const atual = await client.query(
-        `SELECT placa, nome, status, chamadas_guiche FROM fila_motoristas WHERE id = $1 FOR UPDATE`,
+        `SELECT placa, nome, status, chamadas_guiche, chamada_count,
+                produto_codigo, quantidade_paletes
+           FROM fila_motoristas WHERE id = $1 FOR UPDATE`,
         [id]
       );
       if (!atual.rowCount) {
@@ -1215,17 +1637,52 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       }
 
       let novo = status;
-      let chamadas = atual.rows[0].chamadas_guiche;
-      let derrubado = false;
+      let chamadas = atual.rows[0].chamada_count;
 
       if (status === 'chamado_guiche') {
         if (chamadas >= 3) {
-          novo = 'ausente';
-          derrubado = true;
-          mot = '3 chamadas no guichê sem comparecimento';
-        } else {
-          chamadas += 1;
+          await client.query('ROLLBACK');
+          return res.status(409).json({ erro: 'As 3 chamadas já foram feitas. Aguarde o fim do prazo da última chamada.' });
         }
+        chamadas += 1;
+      }
+
+      if (status === 'carregado' && atual.rows[0].produto_codigo && atual.rows[0].quantidade_paletes) {
+        await client.query(
+          `SELECT pg_advisory_xact_lock(hashtext($1))`,
+          ['fila:saldo:' + atual.rows[0].produto_codigo]
+        );
+        const estoque = await client.query(
+          `SELECT saldo_paletes FROM fila_saldos WHERE produto_codigo = $1 FOR UPDATE`,
+          [atual.rows[0].produto_codigo]
+        );
+        const demanda = Number(atual.rows[0].quantidade_paletes);
+        const saldoAtual = estoque.rowCount ? Number(estoque.rows[0].saldo_paletes) : 0;
+        const filaProduto = await listarCompromissos(client, atual.rows[0].produto_codigo);
+        let comprometidoAFrente = 0;
+        for (const item of filaProduto.rows) {
+          if (item.id === id) break;
+          comprometidoAFrente += Number(item.quantidade_paletes) || 0;
+        }
+        const coberturaDoVeiculo = saldoAtual - comprometidoAFrente;
+        if (coberturaDoVeiculo < demanda) {
+          await client.query('ROLLBACK');
+          return res.status(409).json({
+            erro: `Saldo sem cobertura para esta posição: disponíveis após compromissos anteriores ${Math.max(0, coberturaDoVeiculo)}, necessários ${demanda}.`,
+            saldo_insuficiente: true,
+          });
+        }
+        await client.query(
+          `UPDATE fila_saldos
+              SET saldo_paletes = saldo_paletes - $2, atualizado_em = now(), atualizado_por = $3
+            WHERE produto_codigo = $1`,
+          [atual.rows[0].produto_codigo, demanda, op]
+        );
+        await client.query(
+          `INSERT INTO fila_saldos_log (produto_codigo, saldo_anterior, saldo_novo, operador)
+           VALUES ($1, $2, $3, $4)`,
+          [atual.rows[0].produto_codigo, saldoAtual, saldoAtual - demanda, op]
+        );
       }
 
       await client.query(
@@ -1235,9 +1692,14 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
                 status_alterado_em = now(),
                 status_alterado_por = $4,
                 chamadas_guiche = $5,
+                chamada_count = $5,
+                ultima_chamada_em = CASE WHEN $2::text = 'chamado_guiche' THEN now() ELSE ultima_chamada_em END,
+                prioridade_em = CASE WHEN $2::text = 'fila_2'
+                                     THEN COALESCE(prioridade_em, now()) ELSE prioridade_em END,
                 liberado_guiche_em = CASE WHEN $2::text = 'fila_2'
                                           THEN COALESCE(liberado_guiche_em, now()) ELSE liberado_guiche_em END,
-                carregado_em = CASE WHEN $2::text = 'carregado' THEN now() ELSE carregado_em END
+                carregado_em = CASE WHEN $2::text = 'carregado' THEN now() ELSE carregado_em END,
+                saida_em = CASE WHEN $2::text = 'carregado' THEN now() ELSE saida_em END
           WHERE id = $1`,
         [id, novo, mot || null, op, chamadas]
       );
@@ -1275,9 +1737,12 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
           });
         }
       }
-      res.json({ ok: true, status: novo, chamadas_guiche: chamadas, derrubado });
+      res.json({ ok: true, status: novo, chamadas_guiche: chamadas, chamada_count: chamadas });
     } catch (e) {
       await client.query('ROLLBACK').catch(() => {});
+      if (e instanceof Recusa) {
+        return res.status(e.status).json(e.corpo);
+      }
       console.error('fila status', e);
       res.status(500).json({ erro: 'Erro interno.' });
     } finally {
@@ -1343,6 +1808,8 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     const placa = normPlaca(b.placa);
     const nome = String(b.nome || '').trim().replace(/\s+/g, ' ').slice(0, 40);
     const pedido = String(b.pedido || '').trim().slice(0, 30) || null;
+    const produtoCodigo = String(b.produto_codigo || '').trim().toUpperCase();
+    const quantidadePaletes = Number(b.quantidade_paletes);
     const op = String(req.usuarioFila || b.operador || '').trim().slice(0, 60);
 
     if (!RE_PLACA.test(placa)) {
@@ -1354,11 +1821,25 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     if (!op) {
       return res.status(400).json({ erro: 'Informe o nome do operador.' });
     }
+    if (!CODIGOS_PRODUTO.has(produtoCodigo)) {
+      return res.status(400).json({ erro: 'Selecione um produto válido.' });
+    }
+    if (!Number.isSafeInteger(quantidadePaletes) || quantidadePaletes < 1 || quantidadePaletes > 500) {
+      return res.status(400).json({ erro: 'Informe a quantidade de paletes (de 1 a 500).' });
+    }
 
     try {
       await processarCiclo();
       const id = await comTravaDaPlaca(placa, async (client) => {
         const atual = await montarEstado(client, placa);
+        if (atual.cooldown_ativo) {
+          throw new Recusa(429, {
+            erro: 'Esta placa ainda está no intervalo obrigatório após a saída.',
+            cooldown_ativo: true,
+            cooldown_restante_ms: atual.cooldown_restante_ms,
+            cooldown_ate_ts: atual.cooldown_ate_ts,
+          });
+        }
         if (atual.status !== 'vazio') {
           throw new Recusa(409, {
             erro: `A placa ${placa} já tem um ciclo em andamento (${atual.status}). Use as ações da linha dela.`,
@@ -1369,12 +1850,17 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         const ins = await client.query(
           `INSERT INTO fila_motoristas
              (data_fila, placa, nome, pedido, ip, user_agent,
+              produto_codigo, quantidade_paletes, prioridade_em, origem_cadastro,
               status, liberado_guiche_em, status_alterado_em, status_alterado_por)
-           VALUES ($1::date, $2, $3, $4, $5, 'painel', 'fila_2', now(), now(), $6)
+           VALUES ($1::date, $2, $3, $4, $5, 'painel', $6, $7, now(), 'painel',
+                   'fila_2', now(), now(), $8)
            RETURNING id`,
-          [rel.hoje, placa, nome, pedido, ipDe(req), op]
+          [rel.hoje, placa, nome, pedido, ipDe(req), produtoCodigo, quantidadePaletes, op]
         );
-        await logar(client, ins.rows[0].id, null, 'fila_2', 'Cadastro direto na Fila 2 pelo painel', op);
+        await logar(
+          client, ins.rows[0].id, null, 'fila_2', 'Cadastro direto na Fila 2 pelo painel', op,
+          { origem_cadastro: 'painel' }
+        );
         return ins.rows[0].id;
       });
       broadcastFilaUpdate('novo-fila2', placa);
@@ -1485,6 +1971,11 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
   if (!cfg.monitorKey || !cfg.adminKey) {
     console.warn('[fila] Defina FILA_MONITOR_KEY e FILA_ADMIN_KEY.');
   }
+
+  const cicloTimer = setInterval(() => {
+    processarCiclo().catch((e) => console.error('fila ciclo automático', e));
+  }, 15000);
+  cicloTimer.unref();
 
   app.use('/api/fila', router);
 };

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#153b63">
+<meta name="theme-color" content="#193768">
 <title>Fila de motoristas — FOB</title>
 <link rel="manifest" href="/fila-manifest.json">
 <link rel="apple-touch-icon" href="/fila-icone-192.png">
@@ -13,19 +13,20 @@
 <style>
   :root {
     color-scheme: light;
-    --bg: #f3f6fa;
+    --bg: #193768;
     --card: #ffffff;
-    --tx: #17283d;
-    --mut: #718096;
-    --pri: #1d4f82;
-    --pri-dark: #153b63;
-    --pri-soft: #eaf1f8;
-    --ok: #16845b;
-    --ok-soft: #e8f5ef;
-    --warn: #a96b13;
-    --warn-soft: #fff5e5;
-    --err: #b54747;
-    --err-soft: #fff0f0;
+    --tx: #193768;
+    --mut: #6b7280;
+    --pri: #67b5bf;
+    --pri-dark: #193768;
+    --pri-soft: #e7f5f6;
+    --ok: #38b26a;
+    --ok-soft: #e8f7ee;
+    --warn: #f0b429;
+    --warn-soft: #fff7df;
+    --err: #e2574c;
+    --err-soft: #fff0ee;
+    --cooldown: #6b7280;
     --bd: #e2e8f0;
     --shadow: 0 12px 32px rgba(24, 47, 75, .07);
     --radius: 20px;
@@ -38,7 +39,7 @@
     margin: 0;
     font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     background:
-      radial-gradient(ellipse at 50% -15%, rgba(39, 91, 139, .11), transparent 48%),
+      radial-gradient(ellipse at 50% -15%, rgba(103, 181, 191, .24), transparent 48%),
       var(--bg);
     color: var(--tx);
     -webkit-font-smoothing: antialiased;
@@ -58,15 +59,15 @@
     width: fit-content;
     margin: 2px 0 24px;
     padding: 9px 13px 9px 36px;
-    border: 1px solid rgba(29, 79, 130, .12);
+    border: 1px solid rgba(255,255,255,.2);
     border-radius: 999px;
-    background: rgba(255,255,255,.82);
+    background: rgba(255,255,255,.96);
     color: var(--pri-dark);
     font-size: 11px;
     font-weight: 800;
     letter-spacing: .13em;
     position: relative;
-    box-shadow: 0 4px 14px rgba(24,47,75,.04);
+    box-shadow: 0 4px 14px rgba(7,22,47,.16);
   }
   main::after {
     content: " ";
@@ -78,13 +79,13 @@
     border-radius: 4px 4px 4px 1px;
     background: var(--pri);
     transform: rotate(-12deg);
-    box-shadow: 5px 3px 0 -2px #7fa3c6;
+    box-shadow: 5px 3px 0 -2px #8cc8cf;
     pointer-events: none;
   }
 
   h1 {
     margin: 0 0 5px;
-    color: var(--tx);
+    color: #fff;
     font-size: clamp(23px, 6vw, 27px);
     line-height: 1.15;
     font-weight: 780;
@@ -92,10 +93,20 @@
   }
   .sub {
     margin: 0 0 22px;
-    color: var(--mut);
+    color: #8cc8cf;
     font-size: 13px;
     line-height: 1.5;
     letter-spacing: .01em;
+  }
+  footer {
+    width: min(100%, 480px);
+    margin: -18px auto 0;
+    padding: 0 18px max(16px, env(safe-area-inset-bottom));
+    color: #8cc8cf;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: .08em;
+    text-align: center;
   }
 
   .card {
@@ -119,20 +130,20 @@
   label {
     display: block;
     margin: 17px 0 8px;
-    color: #34465b;
+    color: #193768;
     font-size: 13px;
     font-weight: 700;
     letter-spacing: .01em;
   }
-  input {
+  input, select {
     display: block;
     width: 100%;
     min-height: 54px;
     padding: 14px 15px;
-    border: 1.5px solid #dbe3ed;
+    border: 1.5px solid #dce8ee;
     border-radius: 13px;
     outline: none;
-    background: #f8fafc;
+    background: #f5fafb;
     color: var(--tx);
     font: inherit;
     font-size: 16px;
@@ -140,10 +151,10 @@
     appearance: none;
   }
   input::placeholder { color: #a0acba; }
-  input:focus {
-    border-color: #5d88b2;
+  input:focus, select:focus {
+    border-color: #67b5bf;
     background: #fff;
-    box-shadow: 0 0 0 4px rgba(45, 105, 158, .11);
+    box-shadow: 0 0 0 4px rgba(103, 181, 191, .2);
   }
   #placa, #placaRevalidacao {
     text-transform: uppercase;
@@ -163,23 +174,23 @@
     padding: 15px 18px;
     border: 0;
     border-radius: 14px;
-    background: linear-gradient(135deg, #245f96, #173f69);
+    background: linear-gradient(135deg, #67b5bf, #328b9a);
     color: #fff;
     font: inherit;
     font-size: 15px;
     font-weight: 750;
     letter-spacing: .005em;
     cursor: pointer;
-    box-shadow: 0 7px 16px rgba(29, 79, 130, .19);
+    box-shadow: 0 7px 16px rgba(25, 55, 104, .2);
     transition: transform .16s ease, box-shadow .16s ease, opacity .16s ease;
     -webkit-tap-highlight-color: transparent;
   }
-  button:active:not(:disabled) { transform: translateY(1px) scale(.99); box-shadow: 0 3px 9px rgba(29,79,130,.15); }
-  button:focus-visible { outline: 3px solid rgba(45,105,158,.28); outline-offset: 3px; }
+  button:active:not(:disabled) { transform: translateY(1px) scale(.99); box-shadow: 0 3px 9px rgba(25,55,104,.15); }
+  button:focus-visible { outline: 3px solid rgba(103,181,191,.45); outline-offset: 3px; }
   button:disabled { opacity: .52; cursor: not-allowed; box-shadow: none; }
   button.btn-ok {
-    background: linear-gradient(135deg, #1b9668, #11734f);
-    box-shadow: 0 7px 16px rgba(22,132,91,.18);
+    background: linear-gradient(135deg, #38b26a, #208c50);
+    box-shadow: 0 7px 16px rgba(56,178,106,.18);
   }
   button.btn-sec {
     min-height: 46px;
@@ -193,7 +204,7 @@
     box-shadow: none;
   }
   button.btn-warn {
-    background: linear-gradient(135deg, #bd8128, #986015);
+    background: linear-gradient(135deg, #f0b429, #c58d15);
     color: #fff;
   }
 
@@ -237,6 +248,92 @@
     font-variant-numeric: tabular-nums;
     text-align: center;
   }
+  .fila-ident {
+    margin: -4px 0 14px;
+    color: #193768;
+    font-size: 15px;
+    font-weight: 800;
+    letter-spacing: .08em;
+    text-align: center;
+  }
+  .checkbox-field {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin-top: 16px;
+    color: #193768;
+    font-size: 13px;
+    font-weight: 650;
+    line-height: 1.4;
+  }
+  .checkbox-field input {
+    flex: 0 0 auto;
+    width: 20px;
+    min-height: 20px;
+    margin: 0;
+    accent-color: #67b5bf;
+  }
+  .anel { isolation: isolate; }
+  .anel {
+    position: relative;
+    display: grid;
+    width: 176px;
+    height: 176px;
+    margin: 12px auto 8px;
+    place-content: center;
+    border: 7px solid var(--farol, #38b26a);
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 0 0 8px color-mix(in srgb, var(--farol, #38b26a) 12%, transparent);
+    color: var(--farol, #38b26a);
+    text-align: center;
+    transition: border-color .2s ease, box-shadow .2s ease, color .2s ease;
+  }
+  .anel::before {
+    position: absolute;
+    z-index: -1;
+    inset: -23px;
+    border-radius: 50%;
+    background: var(--farol, #38b26a);
+    content: "";
+    opacity: .13;
+    filter: blur(17px);
+  }
+  .anel.farol-verde { --farol: #38b26a; }
+  .anel.farol-amarelo { --farol: #f0b429; }
+  .anel.farol-cooldown { --farol: #6b7280; }
+  .anel-label {
+    display: block;
+    margin-bottom: 3px;
+    color: #8cc8cf;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: .14em;
+  }
+  .anel-valor {
+    display: block;
+    font-size: 54px;
+    line-height: 1;
+    font-weight: 850;
+    letter-spacing: -.06em;
+    font-variant-numeric: tabular-nums;
+  }
+  .anel-valor.compacto { font-size: 32px; letter-spacing: 0; }
+  .farol-legenda {
+    margin: 0 0 12px;
+    color: #193768;
+    font-size: 12px;
+    font-weight: 800;
+    text-align: center;
+  }
+  .pulos {
+    margin: -7px 0 14px;
+    color: #193768;
+    font-size: 12px;
+    font-weight: 700;
+    text-align: center;
+  }
+  .cooldown-info { color: #6b7280; text-align: center; }
   .previsao {
     margin: 0 0 20px;
     color: var(--pri);
@@ -265,7 +362,7 @@
     font-size: 13px;
   }
   .row span:first-child { color: var(--mut); font-weight: 550; }
-  .row b { color: #2a3d52; font-weight: 750; text-align: right; overflow-wrap: anywhere; }
+  .row b {   color: #193768; font-weight: 750; text-align: right; overflow-wrap: anywhere; }
 
   .aviso {
     margin-top: 14px;
@@ -273,7 +370,7 @@
     font-size: 12px;
     line-height: 1.55;
   }
-  .aviso b { color: #42566d; }
+  .aviso b {   color: #193768; }
   .link-trocar {
     display: block;
     width: auto;
@@ -293,11 +390,11 @@
   .chamada-alerta {
     margin: 0 0 17px;
     padding: 15px;
-    border: 1px solid #efcf99;
-    border-left: 4px solid #c78a2c;
+    border: 1px solid #f5d875;
+    border-left: 4px solid #f0b429;
     border-radius: 13px;
-    background: #fff6e8;
-    color: #765018;
+    background: #fff7df;
+    color: #765a10;
     font-size: 14px;
     line-height: 1.45;
     font-weight: 800;
@@ -307,13 +404,12 @@
     font-size: 12px;
     line-height: 1.55;
   }
-  #boxDesfazer { margin-top: 16px; }
-  #boxDesfazer button { width: 100%; }
 
   @media (max-width: 360px) {
     main { padding-left: 14px; padding-right: 14px; }
     .card { padding: 18px; }
     .pos { font-size: 64px; }
+    .anel { width: 158px; height: 158px; }
   }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
@@ -355,6 +451,28 @@
     <label for="pedido">Número do pedido</label>
     <input id="pedido" maxlength="30" inputmode="numeric" placeholder="Ex: 123456" required>
 
+    <label for="produtoCodigo">Produto</label>
+    <select id="produtoCodigo" required>
+      <option value="">Selecione o produto</option>
+      <option value="CPIII-32">CSN CP3 (CPIII-32)</option>
+      <option value="CPII-F-MA">Mauá (CPII-F-MA)</option>
+      <option value="CPII-E-32">CP2-E (CPII-E-32)</option>
+      <option value="CPII-F25-MA">Mauázinho (CPII-F25-MA)</option>
+      <option value="CPV">CP5 (CPV)</option>
+    </select>
+
+    <label for="quantidadePaletes">Quantidade de paletes</label>
+    <input id="quantidadePaletes" type="number" min="1" max="500" step="1" inputmode="numeric" required>
+
+    <label class="checkbox-field" for="celularTerceiro">
+      <input id="celularTerceiro" type="checkbox">
+      Estou usando o celular de outra pessoa
+    </label>
+    <div id="justificativaBox" class="hidden">
+      <label for="justificativaTerceiro">Justificativa</label>
+      <input id="justificativaTerceiro" maxlength="300" placeholder="Informe por que está usando outro celular">
+    </div>
+
     <button id="btn" type="submit">Entrar na fila do guichê</button>
     <div id="formMsg" class="msg err hidden"></div>
     <p class="aviso">A entrada só é liberada quando o veículo está com status <b>Vazio</b>.</p>
@@ -364,15 +482,19 @@
   <div id="telaFila1" class="card hidden">
     <div id="boxChamadaGuiche" class="chamada-alerta hidden"></div>
     <p class="pri-title">⏳ Fila 1 — Atendimento Guichê</p>
-    <div>Sua posição no guichê</div>
-    <div class="pos" id="f1Pos">-</div>
+    <div class="fila-ident">PLACA <span id="f1PlacaTopo"></span></div>
+    <div class="anel farol-verde" id="f1Anel">
+      <span class="anel-label">POSIÇÃO</span>
+      <strong class="anel-valor" id="f1Pos">-</strong>
+    </div>
+    <div class="farol-legenda" id="f1FarolLegenda">Disponibilidade em confirmação</div>
     <div class="previsao" id="f1Previsao">Calculando previsão...</div>
+    <div class="pulos" id="f1Pulos"></div>
+    <div class="row"><span>Chamadas guichê</span><b id="f1Chamadas">0 / 3</b></div>
 
-    <div class="row"><span>Placa</span><b id="f1Placa"></b></div>
     <div class="row"><span>Motorista</span><b id="f1Nome"></b></div>
     <div class="row"><span>Pedido</span><b id="f1Pedido"></b></div>
     <div class="row"><span>Entrada</span><b id="f1Hora"></b></div>
-    <div class="row"><span>Chamadas guichê</span><b id="f1Chamadas">0 / 3</b></div>
 
     <div class="msg warn">
       Compareça à expedição com o <b>checklist preenchido</b>. Após 3 chamadas sem resposta, você perde a vez.
@@ -387,15 +509,31 @@
     <div id="boxChamadaDoca" class="chamada-alerta hidden"></div>
     <p class="ok-title">✔ Liberado — Fila de Carregamento</p>
     <p class="aviso" style="margin-top:0">Documentos e pedido validados no guichê. Acompanhe também pelo painel da portaria.</p>
-    <div>Posição para carregar</div>
-    <div class="pos" id="f2Pos">-</div>
+    <div class="fila-ident">PLACA <span id="f2PlacaTopo"></span></div>
+    <div class="anel farol-verde" id="f2Anel">
+      <span class="anel-label">POSIÇÃO</span>
+      <strong class="anel-valor" id="f2Pos">-</strong>
+    </div>
+    <div class="farol-legenda" id="f2FarolLegenda">Disponibilidade em confirmação</div>
+    <div class="pulos" id="f2Pulos"></div>
 
-    <div class="row"><span>Placa</span><b id="f2Placa"></b></div>
     <div class="row"><span>Motorista</span><b id="f2Nome"></b></div>
     <div class="row"><span>Pedido</span><b id="f2Pedido"></b></div>
     <div class="row"><span>Liberado às</span><b id="f2Hora"></b></div>
 
     <button type="button" class="link-trocar" id="btnTrocarF2">Consultar outra placa</button>
+  </div>
+
+  <div id="telaCooldown" class="card hidden">
+    <p class="warn-title">Intervalo obrigatório após a saída</p>
+    <div class="fila-ident">PLACA <span id="cooldownPlaca"></span></div>
+    <div class="anel farol-cooldown" id="cooldownAnel">
+      <span class="anel-label">LIBERA EM</span>
+      <strong class="anel-valor" id="cooldownTimer">45:00</strong>
+    </div>
+    <p class="cooldown-info">A nova entrada será liberada automaticamente ao término do intervalo.</p>
+    <button type="button" id="btnDesfazerCooldown" class="btn-sec hidden">Desfazer entrega (cliquei por engano)</button>
+    <button type="button" class="link-trocar" id="btnTrocarCooldown">Consultar outra placa</button>
   </div>
 
   <!-- 5. ESTADO: CARREGADO (EM TRÂNSITO -> AGUARDANDO ENTREGA) -->
@@ -410,23 +548,113 @@
 
     <button type="button" id="btnFinalizarEntrega" class="btn-ok">Finalizei a entrega</button>
 
-    <div id="boxDesfazer" class="msg ok hidden">
-      Entrega registrada! Status voltou para <b>Vazio</b>.
-      <button type="button" id="btnDesfazerEntrega" class="btn-sec" style="margin-top:10px">Desfazer (cliquei por engano)</button>
-    </div>
-
     <div id="carregadoMsg" class="msg err hidden"></div>
     <button type="button" class="link-trocar" id="btnTrocarCarregado">Consultar outra placa</button>
   </div>
 </main>
+<footer>2026 - V2.0</footer>
 
 <script>
 (function () {
   var $ = function (id) { return document.getElementById(id); };
-  var TELAS = ['carregando', 'erro', 'form', 'telaFila1', 'telaFila2', 'telaCarregado'];
+  var TELAS = ['carregando', 'erro', 'form', 'telaFila1', 'telaFila2', 'telaCarregado', 'telaCooldown'];
   var filaEventSource = null;
   var filaPlacaMonitorada = '';
   var ultimaChamadaAlertada = 0;
+  var cooldownInterval = null, cooldownAte = 0;
+  var chamadaInterval = null, chamadaAte = 0;
+
+  function formatarContagem(ms) {
+    var total = Math.max(0, Math.ceil(ms / 1000));
+    var minutos = Math.floor(total / 60);
+    var segundos = total % 60;
+    return String(minutos).padStart(2, '0') + ':' + String(segundos).padStart(2, '0');
+  }
+
+  function aplicarFarol(anelId, legendaId, farol) {
+    var anel = $(anelId);
+    anel.classList.remove('farol-verde', 'farol-amarelo', 'farol-cooldown');
+    var verde = farol === 'verde';
+    anel.classList.add(verde ? 'farol-verde' : 'farol-amarelo');
+    $(legendaId).textContent = verde
+      ? 'Disponibilidade confirmada'
+      : 'Disponibilidade sujeita a confirmação';
+  }
+
+  function textoPulos(total) {
+    var pulos = Number(total) || 0;
+    return pulos + (pulos === 1 ? ' chamada sem atendimento' : ' chamadas sem atendimento') +
+      ' antes da sua posição';
+  }
+
+  function iniciarCooldown(dados) {
+    if (cooldownInterval) clearInterval(cooldownInterval);
+    if (chamadaInterval) clearInterval(chamadaInterval);
+    chamadaInterval = null;
+    cooldownAte = Date.now() + Math.max(0, Number(dados.cooldown_restante_ms) || 0);
+    $('cooldownPlaca').textContent = dados.placa || '';
+    var desfazerAte = Number(dados.pode_desfazer_ate_ts) || 0;
+    iniciarMonitoramento(dados.placa);
+    mostrar('telaCooldown');
+
+    function atualizar() {
+      var restante = cooldownAte - Date.now();
+      $('cooldownTimer').textContent = formatarContagem(restante);
+      $('btnDesfazerCooldown').classList.toggle('hidden',
+        !dados.pode_desfazer || desfazerAte && Date.now() >= desfazerAte);
+      if (restante <= 0) {
+        clearInterval(cooldownInterval);
+        cooldownInterval = null;
+        consultarStatusPlaca(dados.placa, true);
+      }
+    }
+
+    atualizar();
+    if (cooldownAte > Date.now()) cooldownInterval = setInterval(atualizar, 1000);
+  }
+
+  function iniciarCronometroChamada(dados) {
+    if (chamadaInterval) clearInterval(chamadaInterval);
+    chamadaInterval = null;
+    var count = Number(dados.chamada_count || dados.chamadas_guiche || 0);
+    var chamadaAtiva = dados.status === 'chamado_guiche' && dados.ultima_chamada_ts;
+    if (!chamadaAtiva) {
+      $('f1Chamadas').textContent = count + ' / 3';
+      return;
+    }
+    if (r.status === 429 && r.j && r.j.cooldown_ativo) {
+      salvarPerfil(placa, nome);
+      aplicarEstado({
+        status: 'vazio',
+        placa: placa,
+        cooldown_ativo: true,
+        cooldown_restante_ms: r.j.cooldown_restante_ms,
+        cooldown_ate_ts: r.j.cooldown_ate_ts,
+        pode_desfazer: false
+      });
+      return;
+    }
+    if (r.j && r.j.exige_justificativa_terceiro) {
+      $('celularTerceiro').checked = true;
+      $('justificativaBox').classList.remove('hidden');
+      $('justificativaTerceiro').required = true;
+      $('justificativaTerceiro').focus();
+    }
+    chamadaAte = Number(dados.ultima_chamada_ts) + Number(dados.janela_chamada_seg || 120) * 1000;
+    function atualizar() {
+      var restante = chamadaAte - Date.now();
+      $('f1Chamadas').textContent = count + ' / 3 · ' + (restante > 0
+        ? formatarContagem(restante)
+        : 'prazo encerrado');
+      if (restante <= 0) {
+        clearInterval(chamadaInterval);
+        chamadaInterval = null;
+        consultarStatusPlaca(dados.placa, true);
+      }
+    }
+    atualizar();
+    if (chamadaAte > Date.now()) chamadaInterval = setInterval(atualizar, 1000);
+  }
 
   function mostrar(id) {
     TELAS.forEach(function (x) { $(x).classList.toggle('hidden', x !== id); });
@@ -629,6 +857,9 @@
       filaEventSource.close();
       filaEventSource = null;
     }
+    if (cooldownInterval) clearInterval(cooldownInterval);
+    if (chamadaInterval) clearInterval(chamadaInterval);
+    cooldownInterval = chamadaInterval = null;
     filaPlacaMonitorada = '';
     esconderAviso();
     cancelarPush();
@@ -636,6 +867,12 @@
     $('placa').value = '';
     $('nome').value = '';
     $('pedido').value = '';
+    $('produtoCodigo').value = '';
+    $('quantidadePaletes').value = '';
+    $('celularTerceiro').checked = false;
+    $('justificativaTerceiro').value = '';
+    $('justificativaTerceiro').required = false;
+    $('justificativaBox').classList.add('hidden');
     mostrar('form');
     $('placa').focus();
   }
@@ -691,6 +928,11 @@
 
   // Renderiza o estado exato retornado pelo backend para a placa
   function aplicarEstado(dados) {
+    if (dados.cooldown_ativo) {
+      iniciarCooldown(dados);
+      return;
+    }
+
     // 1. Se houver bloqueio de acesso remoto aplicado pelo faturista
     if (dados.bloqueado_remoto) {
       iniciarMonitoramento(dados.placa);
@@ -704,14 +946,29 @@
 
     // ESTADO: VAZIO -> libera formulário para entrar na Fila 1
     if (st === 'vazio') {
-      $('formMsg').textContent = '';
-      $('formMsg').classList.add('hidden');
+      if (cooldownInterval) clearInterval(cooldownInterval);
+      if (chamadaInterval) clearInterval(chamadaInterval);
+      cooldownInterval = null;
+      chamadaInterval = null;
+      if (dados.ultimo_status === 'ausente') {
+        $('formMsg').textContent = dados.ultimo_motivo || 'Você foi marcado como ausente.';
+        $('formMsg').classList.remove('hidden');
+      } else {
+        $('formMsg').textContent = '';
+        $('formMsg').classList.add('hidden');
+      }
       var perfil = lerPerfilSalvo();
       if (perfil) {
         $('placa').value = perfil.placa || '';
         $('nome').value = perfil.nome || '';
       }
       $('pedido').value = '';
+      $('produtoCodigo').value = '';
+      $('quantidadePaletes').value = '';
+      $('celularTerceiro').checked = false;
+      $('justificativaTerceiro').value = '';
+      $('justificativaTerceiro').required = false;
+      $('justificativaBox').classList.add('hidden');
       mostrar('form');
       return;
     }
@@ -722,13 +979,15 @@
       $('f1Previsao').textContent = dados.previsao_minutos != null
         ? 'Previsão estimada: ~' + dados.previsao_minutos + ' min'
         : 'Previsão em cálculo conforme ritmo do guichê';
-      $('f1Placa').textContent = dados.placa;
+      $('f1PlacaTopo').textContent = dados.placa;
       $('f1Nome').textContent = dados.nome || '';
       $('f1Pedido').textContent = dados.pedido || '-';
       $('f1Hora').textContent = dados.registrado_em || '-';
 
-      var chamadas = Number(dados.chamadas_guiche || 0);
-      $('f1Chamadas').textContent = chamadas + ' / 3';
+      var chamadas = Number(dados.chamada_count || dados.chamadas_guiche || 0);
+      iniciarCronometroChamada(dados);
+      aplicarFarol('f1Anel', 'f1FarolLegenda', dados.farol);
+      $('f1Pulos').textContent = textoPulos(dados.pulos);
 
       var boxCh = $('boxChamadaGuiche');
       if (st === 'chamado_guiche' || chamadas > 0) {
@@ -749,11 +1008,16 @@
 
     // ESTADO: FILA 2 (liberado no guichê -> aguardando carregamento / TV)
     if (st === 'fila_2' || st === 'chamado_carga' || st === 'carregando') {
-      $('f2Pos').textContent = st === 'carregando' ? 'NA DOCA' : ((dados.posicao || '-') + 'º');
-      $('f2Placa').textContent = dados.placa;
+      if (chamadaInterval) clearInterval(chamadaInterval);
+      chamadaInterval = null;
+      $('f2Pos').textContent = st === 'carregando' ? 'DOCA' : ((dados.posicao || '-') + 'º');
+      $('f2Pos').classList.toggle('compacto', st === 'carregando');
+      $('f2PlacaTopo').textContent = dados.placa;
       $('f2Nome').textContent = dados.nome || '';
       $('f2Pedido').textContent = dados.pedido || '-';
       $('f2Hora').textContent = dados.liberado_guiche_em || dados.registrado_em || '-';
+      aplicarFarol('f2Anel', 'f2FarolLegenda', dados.farol);
+      $('f2Pulos').textContent = textoPulos(dados.pulos);
 
       var boxDoca = $('boxChamadaDoca');
       if (st === 'chamado_carga' || st === 'carregando') {
@@ -774,11 +1038,12 @@
 
     // ESTADO: CARREGADO (aguardando motorista clicar "Finalizei a entrega")
     if (st === 'carregado') {
+      if (chamadaInterval) clearInterval(chamadaInterval);
+      chamadaInterval = null;
       $('cPlaca').textContent = dados.placa;
       $('cNome').textContent = dados.nome || '';
       $('cPedido').textContent = dados.pedido || '-';
       $('cHora').textContent = dados.carregado_em || '-';
-      $('boxDesfazer').classList.add('hidden');
       $('btnFinalizarEntrega').classList.remove('hidden');
       $('btnFinalizarEntrega').disabled = false;
       $('btnFinalizarEntrega').textContent = 'Finalizei a entrega';
@@ -807,9 +1072,13 @@
   $('placa').addEventListener('input', function () {
     this.value = normalizarPlaca(this.value);
   });
+  $('celularTerceiro').addEventListener('change', function () {
+    $('justificativaBox').classList.toggle('hidden', !this.checked);
+    $('justificativaTerceiro').required = this.checked;
+  });
 
   // Botões para trocar/consultar outra placa
-  ['btnTrocarF1', 'btnTrocarF2', 'btnTrocarCarregado'].forEach(function (id) {
+  ['btnTrocarF1', 'btnTrocarF2', 'btnTrocarCarregado', 'btnTrocarCooldown'].forEach(function (id) {
     $(id).addEventListener('click', limparPerfilParaTroca);
   });
 
@@ -864,6 +1133,7 @@
     var placa = normalizarPlaca($('placa').value);
     var nome = $('nome').value.trim();
     var pedido = $('pedido').value.trim();
+    var celularTerceiro = $('celularTerceiro').checked;
 
     function falha(t) {
       m.textContent = t;
@@ -872,7 +1142,16 @@
       btn.textContent = 'Entrar na fila do guichê';
     }
 
-    var dados = { placa: placa, nome: nome, pedido: pedido, device_token: obterDeviceToken() };
+    var dados = {
+      placa: placa,
+      nome: nome,
+      pedido: pedido,
+      device_id: obterDeviceToken(),
+      celular_terceiro: celularTerceiro,
+      justificativa_terceiro: $('justificativaTerceiro').value.trim(),
+      produto_codigo: $('produtoCodigo').value,
+      quantidade_paletes: Number($('quantidadePaletes').value)
+    };
     tocar('guiche', true); // o toque em "Entrar" já libera o som, sem tocar nada
 
     // A localização só é pedida se o servidor exigir presença no CD
@@ -916,18 +1195,18 @@
 
   // Ação: Desistir da Fila 1 -> volta para Vazio
   $('btnDesistir').addEventListener('click', function () {
-    var placa = $('f1Placa').textContent;
+    var placa = $('f1PlacaTopo').textContent;
     if (!confirm('Deseja sair da fila do guichê? Seu status voltará para Vazio.')) return;
     $('btnDesistir').disabled = true;
     apiPost('/api/fila/desistir', { placa: placa, device_token: obterDeviceToken() })
       .then(function (r) {
         $('btnDesistir').disabled = false;
-        if (r.status === 200) aplicarEstado({ status: 'vazio', placa: placa });
+        if (r.status === 200) aplicarEstado(r.j);
       })
       .catch(function () { $('btnDesistir').disabled = false; });
   });
 
-  // Ação: Finalizei a entrega (Carregado -> Vazio, com opção Desfazer por 3 min)
+  // Ação: Finalizei a entrega (inicia o intervalo de 45 minutos para nova entrada)
   $('btnFinalizarEntrega').addEventListener('click', function () {
     var placa = $('cPlaca').textContent;
     var m = $('carregadoMsg');
@@ -941,14 +1220,7 @@
     apiPost('/api/fila/finalizar-entrega', { placa: placa, device_token: obterDeviceToken() })
       .then(function (r) {
         if (r.status === 200) {
-          btn.classList.add('hidden');
-          $('boxDesfazer').classList.remove('hidden');
-          // Após 3 minutos sem desfazer, libera automaticamente para nova entrada (Vazio)
-          setTimeout(function () {
-            if (!$('boxDesfazer').classList.contains('hidden')) {
-              aplicarEstado({ status: 'vazio', placa: placa });
-            }
-          }, 180000);
+          aplicarEstado(r.j);
           return;
         }
         btn.disabled = false;
@@ -964,12 +1236,21 @@
       });
   });
 
-  // Ação: Desfazer entrega dentro da janela de 3 min (volta para Carregado)
-  $('btnDesfazerEntrega').addEventListener('click', function () {
-    var placa = $('cPlaca').textContent;
+  // Ação: Desfazer entrega dentro da janela permitida pelo servidor.
+  $('btnDesfazerCooldown').addEventListener('click', function () {
+    var placa = $('cooldownPlaca').textContent;
+    $('btnDesfazerCooldown').disabled = true;
     apiPost('/api/fila/desfazer-entrega', { placa: placa, device_token: obterDeviceToken() })
       .then(function (r) {
         if (r.status === 200) aplicarEstado(r.j);
+        else {
+          $('btnDesfazerCooldown').disabled = false;
+          $('carregadoMsg').textContent = r.j.erro || 'Não foi possível desfazer a entrega.';
+          $('carregadoMsg').classList.remove('hidden');
+        }
+      })
+      .catch(function () {
+        $('btnDesfazerCooldown').disabled = false;
       });
   });
 

@@ -5,24 +5,21 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Gestão da fila — FOB</title>
 <style>
-  :root { --bg:#f3f5f8; --card:#fff; --tx:#16202e; --mut:#5b6879; --pri:#0a5cd6; --bd:#d6dce5; --ok:#0b7a43; --warn:#a15c00; --err:#b3261e; }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg:#0f141b; --card:#18202b; --tx:#e8edf3; --mut:#9aa7b8; --pri:#5b9cff; --bd:#2b3646; --ok:#4cc38a; --warn:#f0b24a; --err:#ff8a80; }
-  }
+  :root { color-scheme:light; --bg:#193768; --card:#fff; --tx:#193768; --mut:#567b87; --pri:#67b5bf; --bd:#dce8ee; --ok:#38b26a; --warn:#f0b429; --err:#e2574c; --neutral:#8cc8cf; }
   * { box-sizing:border-box; }
   body { margin:0; font-family:system-ui,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--tx); }
   header { display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:14px 16px; background:var(--card); border-bottom:1px solid var(--bd); }
   header h1 { font-size:18px; margin:0 auto 0 0; }
-  input, button, select { font:inherit; padding:8px 10px; border-radius:8px; border:1px solid var(--bd); background:var(--bg); color:var(--tx); }
+  input, button, select { font:inherit; padding:8px 10px; border-radius:8px; border:1px solid var(--bd); background:#f6fafb; color:var(--tx); }
   button { cursor:pointer; background:var(--card); }
-  button.pri { background:var(--pri); color:#fff; border-color:var(--pri); }
+  button.pri { background:var(--pri); color:#193768; border-color:var(--pri); }
   button.ok { background:var(--ok); color:#fff; border-color:var(--ok); }
   button.warn { background:var(--warn); color:#fff; border-color:var(--warn); }
   button:disabled { cursor:not-allowed; opacity:.5; }
   main { padding:14px 16px; }
   .barra-topo { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; margin-bottom:10px; }
   .abas { display:flex; gap:6px; flex-wrap:wrap; }
-  .aba.ativa { background:var(--pri); color:#fff; border-color:var(--pri); font-weight:700; }
+  .aba.ativa { background:var(--pri); color:#193768; border-color:var(--pri); font-weight:700; }
   .card-box { background:var(--card); border:1px solid var(--bd); border-radius:10px; padding:12px; margin-bottom:12px; }
   .form-inline { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
   .form-inline input { min-width:130px; }
@@ -42,9 +39,26 @@
   .alerta-vermelho { background:color-mix(in srgb, var(--err) 16%, transparent); color:var(--err); font-weight:800; }
   tr.inativo td { opacity:.6; }
   td.acoes button { padding:5px 8px; font-size:13px; margin-right:4px; }
-  #info { color:var(--mut); font-size:13px; margin:0; }
+  #info { color:var(--neutral); font-size:13px; margin:0; }
   #erro { color:var(--err); margin:8px 0; font-weight:600; }
   .hidden { display:none !important; }
+  .saldo-lista { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:10px; margin-top:10px; }
+  .saldo-item { border:1px solid var(--bd); border-radius:9px; padding:10px; background:#fff; }
+  .saldo-item strong { display:block; margin-bottom:7px; }
+  .saldo-item .form-inline { flex-wrap:nowrap; }
+  .saldo-item input { min-width:70px; width:100%; }
+  .saldo-item button { white-space:nowrap; }
+  .saldo-alerta { margin-top:6px; font-size:12px; font-weight:700; }
+  .saldo-alerta.alerta-vermelho { color:var(--err); }
+  .saldo-alerta.alerta-amarelo { color:#9b7108; }
+  .saldo-alerta.alerta-verde { color:var(--ok); }
+  #saldoErro { margin-top:7px; color:var(--err); font-weight:700; }
+  #erro { color:var(--err); margin:8px 0; font-weight:700; }
+  .prazo-chamada { color:#9b7108; font-weight:700; }
+  .origem-terceiro { color:#9b7108; white-space:normal; min-width:180px; }
+  .farol-pill { display:inline-block; padding:3px 8px; border-radius:999px; font-size:12px; font-weight:800; }
+  .farol-pill.verde { background:#e8f7ee; color:#208c50; }
+  .farol-pill.amarelo { background:#fff7df; color:#9b7108; }
 </style>
 </head>
 <body>
@@ -67,6 +81,15 @@
   </div>
 
   <div id="erro"></div>
+
+  <section id="boxSaldos" class="card-box">
+    <b>Saldo de estoque por produto</b>
+    <div id="listaSaldos" class="saldo-lista">Carregando saldos…</div>
+    <div id="saldoErro"></div>
+    <p style="margin:8px 0 0;font-size:12px;color:var(--mut)">
+      Os paletes comprometidos na fila são considerados no farol do motorista. Ao confirmar como carregado, o saldo físico é baixado.
+    </p>
+  </section>
 
   <!-- Aviso para a TV da portaria -->
   <form id="formAviso" class="card-box">
@@ -99,6 +122,15 @@
     <input id="nPlaca" maxlength="8" placeholder="Placa (ABC1D23)" style="text-transform:uppercase;font-weight:700;width:130px" required>
     <input id="nNome" maxlength="40" placeholder="Nome do motorista" required>
     <input id="nPedido" maxlength="30" placeholder="Pedido (opcional)" style="width:140px">
+    <select id="nProduto" required>
+      <option value="">Produto</option>
+      <option value="CPIII-32">CSN CP3 (CPIII-32)</option>
+      <option value="CPII-F-MA">Mauá (CPII-F-MA)</option>
+      <option value="CPII-E-32">CP2-E (CPII-E-32)</option>
+      <option value="CPII-F25-MA">Mauázinho (CPII-F25-MA)</option>
+      <option value="CPV">CP5 (CPV)</option>
+    </select>
+    <input id="nPaletes" type="number" min="1" max="500" step="1" placeholder="Paletes" style="width:110px" required>
     <button type="submit" class="ok">Lançar na Fila 2</button>
   </form>
 
@@ -124,8 +156,11 @@
           <th>Placa</th>
           <th>Motorista</th>
           <th>Pedido</th>
+          <th>Produto / paletes</th>
+          <th>Farol</th>
+          <th>Cadastro terceiro</th>
           <th>Status</th>
-          <th>Chamadas</th>
+          <th>Chamadas / prazo</th>
           <th>Entrega / Tempo</th>
           <th>Última ação</th>
           <th>Ações</th>
@@ -140,7 +175,7 @@
 (function () {
   var $ = function (id) { return document.getElementById(id); };
   var operador = '';
-  var abaAtual = 'fila1', itensCache = [];
+  var abaAtual = 'fila1', itensCache = [], janelaChamadaSeg = 120;
 
   function obterOperador() {
     return fetch('/eu', { cache: 'no-store' })
@@ -163,6 +198,106 @@
 
   function normPlaca(v) {
     return String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  }
+
+  function atualizarPrazos() {
+    document.querySelectorAll('.prazo-chamada').forEach(function (el) {
+      var restante = Number(el.getAttribute('data-prazo')) - Date.now();
+      if (restante <= 0) {
+        el.textContent = ' · prazo encerrado';
+        return;
+      }
+      var segundos = Math.ceil(restante / 1000);
+      var min = String(Math.floor(segundos / 60)).padStart(2, '0');
+      var seg = String(segundos % 60).padStart(2, '0');
+      el.textContent = ' · ' + min + ':' + seg;
+    });
+  }
+
+  function carregarSaldos() {
+    fetch('/api/fila/saldo', { cache: 'no-store' })
+      .then(function (r) {
+        return r.json().then(function (j) { return { s: r.status, j: j }; });
+      })
+      .then(function (r) {
+        if (r.s !== 200) {
+          $('saldoErro').textContent = r.j.erro || 'Não foi possível carregar os saldos.';
+          return;
+        }
+        $('saldoErro').textContent = '';
+        var lista = $('listaSaldos');
+        lista.innerHTML = '';
+        (r.j.itens || []).forEach(function (item) {
+          var card = document.createElement('div');
+          card.className = 'saldo-item';
+          var titulo = document.createElement('strong');
+          titulo.textContent = item.apelido + ' · ' + item.codigo;
+          card.appendChild(titulo);
+
+          var form = document.createElement('form');
+          form.className = 'form-inline';
+          var input = document.createElement('input');
+          input.type = 'number';
+          input.min = '0';
+          input.max = '1000000';
+          input.step = '1';
+          input.value = item.saldo_paletes;
+          input.setAttribute('aria-label', 'Saldo de paletes para ' + item.apelido);
+          var botao = document.createElement('button');
+          botao.type = 'submit';
+          botao.textContent = 'Atualizar';
+          form.appendChild(input);
+          form.appendChild(botao);
+
+          form.addEventListener('submit', function (e) {
+            e.preventDefault();
+            if (!exigirOp()) return;
+            botao.disabled = true;
+            fetch('/api/fila/saldo/' + encodeURIComponent(item.codigo), {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ saldo_paletes: Number(input.value), operador: operador })
+            })
+              .then(function (response) {
+                return response.json().then(function (j) { return { s: response.status, j: j }; });
+              })
+              .then(function (out) {
+                botao.disabled = false;
+                if (out.s !== 200) {
+                  $('saldoErro').textContent = out.j.erro || 'Não foi possível atualizar o saldo.';
+                  return;
+                }
+                carregarSaldos();
+                carregar();
+              })
+              .catch(function () {
+                botao.disabled = false;
+                $('saldoErro').textContent = 'Sem conexão com o servidor.';
+              });
+          });
+          card.appendChild(form);
+
+          var comprometido = Number(item.comprometido_paletes) || 0;
+          var saldo = Number(item.saldo_paletes) || 0;
+          var alerta = document.createElement('div');
+          alerta.className = 'saldo-alerta';
+          if (saldo < comprometido) {
+            alerta.classList.add('alerta-vermelho');
+            alerta.textContent = 'Sem saldo: ' + comprometido + ' paletes comprometidos.';
+          } else if (saldo - comprometido <= 1) {
+            alerta.classList.add('alerta-amarelo');
+            alerta.textContent = 'Saldo no limite · ' + comprometido + ' paletes comprometidos.';
+          } else {
+            alerta.classList.add('alerta-verde');
+            alerta.textContent = 'Cobertura segura · ' + comprometido + ' paletes comprometidos.';
+          }
+          card.appendChild(alerta);
+          lista.appendChild(card);
+        });
+      })
+      .catch(function () {
+        $('saldoErro').textContent = 'Sem conexão ao carregar os saldos.';
+      });
   }
 
   // ----- Aviso para a TV -----
@@ -246,11 +381,20 @@
     var placa = normPlaca($('nPlaca').value);
     var nome = $('nNome').value.trim();
     var pedido = $('nPedido').value.trim();
+    var produtoCodigo = $('nProduto').value;
+    var quantidadePaletes = Number($('nPaletes').value);
 
     fetch('/api/fila/novo-fila2', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ placa: placa, nome: nome, pedido: pedido, operador: operador })
+      body: JSON.stringify({
+        placa: placa,
+        nome: nome,
+        pedido: pedido,
+        produto_codigo: produtoCodigo,
+        quantidade_paletes: quantidadePaletes,
+        operador: operador
+      })
     })
       .then(function (r) { return r.json().then(function (j) { return { s: r.status, j: j }; }); })
       .then(function (r) {
@@ -258,7 +402,10 @@
         $('nPlaca').value = '';
         $('nNome').value = '';
         $('nPedido').value = '';
+        $('nProduto').value = '';
+        $('nPaletes').value = '';
         carregar();
+        carregarSaldos();
       })
       .catch(function () { alert('Sem conexão com o servidor.'); });
   });
@@ -339,9 +486,16 @@
     })
       .then(function (r) { return r.json(); })
       .then(function (j) {
-        if (j.erro) alert(j.erro);
-        else if (j.derrubado) alert('Motorista atingiu 3 chamadas sem comparecimento e foi marcado como ausente.');
+        if (j.erro && j.saldo_insuficiente) {
+          $('erro').textContent = j.erro;
+          return;
+        }
+        if (j.erro) {
+          alert(j.erro);
+          return;
+        }
         carregar();
+        carregarSaldos();
       });
   }
 
@@ -355,8 +509,12 @@
 
   function acoesParaItem(it) {
     var lista = [];
-    if (it.status === 'fila_1' || it.status === 'chamado_guiche') {
+    if (it.status === 'fila_1') {
       lista.push(['chamado_guiche', 'Chamar (' + (it.chamadas_guiche || 0) + '/3)']);
+      lista.push(['fila_2', 'Liberar Fila 2']);
+      lista.push(['ausente', 'Ausente']);
+      lista.push(['cancelado', 'Cancelar']);
+    } else if (it.status === 'chamado_guiche') {
       lista.push(['fila_2', 'Liberar Fila 2']);
       lista.push(['ausente', 'Ausente']);
       lista.push(['cancelado', 'Cancelar']);
@@ -387,7 +545,10 @@
       });
     }
     if (abaAtual === 'auditoria') {
-      return itensCache.filter(function (i) { return i.alerta_tempo === 'vermelho' || i.alerta_tempo === 'amarelo'; });
+      return itensCache.filter(function (i) {
+        return i.alerta_tempo === 'vermelho' || i.alerta_tempo === 'amarelo' ||
+          i.status === 'ausente' || Boolean(i.justificativa_terceiro);
+      });
     }
     return itensCache;
   }
@@ -407,6 +568,23 @@
       celula(tr, it.placa, 'placa');
       celula(tr, it.nome);
       celula(tr, it.pedido || '—');
+      celula(tr, it.produto_codigo
+        ? it.produto_codigo + ' · ' + (it.quantidade_paletes || 0) + ' palete(s)'
+        : '—');
+      var farolCell = document.createElement('td');
+      if (it.farol === 'verde' || it.farol === 'amarelo') {
+        var farol = document.createElement('span');
+        farol.className = 'farol-pill ' + it.farol;
+        farol.textContent = it.farol === 'verde' ? 'Verde' : 'Amarelo';
+        farolCell.appendChild(farol);
+      } else {
+        farolCell.textContent = '—';
+      }
+      tr.appendChild(farolCell);
+      celula(tr, it.justificativa_terceiro
+        ? 'Celular amigo: ' + it.justificativa_terceiro
+        : (it.origem_cadastro === 'painel' ? 'Painel interno' : 'Celular próprio'),
+      it.justificativa_terceiro ? 'origem-terceiro' : '');
 
       var tdS = document.createElement('td');
       var sp = document.createElement('span');
@@ -415,7 +593,13 @@
       tdS.appendChild(sp);
       tr.appendChild(tdS);
 
-      celula(tr, (it.chamadas_guiche || 0) + '/3');
+      var chamadasCell = celula(tr, (it.chamadas_guiche || 0) + '/3');
+      if (it.status === 'chamado_guiche' && it.ultima_chamada_ts) {
+        var prazo = document.createElement('span');
+        prazo.className = 'prazo-chamada';
+        prazo.setAttribute('data-prazo', Number(it.ultima_chamada_ts) + janelaChamadaSeg * 1000);
+        chamadasCell.appendChild(prazo);
+      }
 
       var tempoTxt = it.duracao_minutos != null
         ? it.duracao_minutos + ' min' + (it.entrega_hora ? ' (' + it.entrega_hora + ')' : '')
@@ -445,8 +629,10 @@
 
   function render(d) {
     itensCache = d.itens || [];
+    janelaChamadaSeg = Number(d.janela_chamada_seg) || 120;
     $('info').textContent = 'Data ' + d.data + ' · ' + d.total + ' registro(s) · atualizado ' + d.emitido_em;
     renderTabela();
+    atualizarPrazos();
   }
 
   function carregar() {
@@ -467,6 +653,8 @@
 
   obterOperador();
   carregar();
+  carregarSaldos();
+  setInterval(atualizarPrazos, 1000);
 
   var filaEventSource = null;
   function conectarEventosFila() {
@@ -474,6 +662,7 @@
     filaEventSource = new EventSource('/api/fila/eventos');
     filaEventSource.addEventListener('fila-update', function () {
       carregar();
+      carregarSaldos();
       if (abaAtual === 'auditoria') carregarBloqueios();
     });
     filaEventSource.addEventListener('aviso', function (event) {
@@ -482,6 +671,7 @@
     filaEventSource.addEventListener('aviso-limpar', function () { mostrarStatusAviso(null); });
     filaEventSource.onopen = function () {
       carregar();
+      carregarSaldos();
     };
   }
   document.addEventListener('visibilitychange', function () {

@@ -6,8 +6,8 @@
   "start_url": "/fila.html",
   "scope": "/fila.html",
   "display": "standalone",
-  "background_color": "#f3f6fa",
-  "theme_color": "#153b63",
+  "background_color": "#193768",
+  "theme_color": "#193768",
   "icons": [
     {
       "src": "/fila-icone-192.png",
