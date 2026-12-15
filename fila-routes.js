@@ -653,8 +653,9 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
 
   async function montarEstado(db, placa) {
     const { rows } = await db.query(`
-      SELECT id, placa, nome, pedido, status, chamadas_guiche, chamada_count,
-             ultima_chamada_em, produto_codigo, quantidade_paletes,
+      SELECT id, placa, nome, pedido, status, motivo, status_alterado_por,
+             chamadas_guiche, chamada_count, ultima_chamada_em,
+             produto_codigo, quantidade_paletes,
              ${fmt('registrado_em')} AS registrado_txt,
              ${fmt('liberado_guiche_em')} AS liberado_txt,
              ${fmt('carregado_em')} AS carregado_txt,
@@ -709,6 +710,8 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
         previsao_minutos: null,
         chamadas_guiche: 0,
         chamada_count: 0,
+        chamada_expirada: false,
+        chamada_perdida_ativa: false,
         pulos: 0,
         cooldown_ativo: espera.rowCount > 0,
         cooldown_restante_ms: espera.rowCount ? Number(espera.rows[0].cooldown_restante_ms) : 0,
@@ -733,6 +736,21 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
     const r = rows[0];
     const naFila1 = FILA1.includes(r.status);
     const naFila2 = FILA2_ATIVOS.includes(r.status);
+    const count = Number(r.chamada_count) || 0;
+    const chamadaExpirada = r.status === 'fila_1' && count >= 1 && count < 3 &&
+      r.status_alterado_por === 'sistema' &&
+      typeof r.motivo === 'string' &&
+      r.motivo.startsWith('Sem atendimento à chamada ');
+    let chamadaPerdidaAtiva = false;
+    if (chamadaExpirada) {
+      const proximaChamada = await db.query(`
+        SELECT EXISTS (
+          SELECT 1 FROM fila_motoristas
+           WHERE id <> $1 AND status = 'chamado_guiche'
+        ) AS existe
+      `, [r.id]);
+      chamadaPerdidaAtiva = proximaChamada.rows[0].existe;
+    }
 
     let posicao = null;
     let previsao = null;
@@ -804,6 +822,8 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       chamada_count: r.chamada_count,
       ultima_chamada_ts: r.ultima_chamada_ts ? Number(r.ultima_chamada_ts) : null,
       janela_chamada_seg: cfg.chamadaJanelaSeg,
+      chamada_expirada: chamadaExpirada,
+      chamada_perdida_ativa: chamadaPerdidaAtiva,
       pulos,
       produto_codigo: r.produto_codigo,
       quantidade_paletes: r.quantidade_paletes,

@@ -302,6 +302,7 @@
   .anel.farol-verde { --farol: #38b26a; }
   .anel.farol-amarelo { --farol: #f0b429; }
   .anel.farol-cooldown { --farol: #6b7280; }
+  .anel.farol-chamada-perdida { --farol: #e2574c; }
   .anel-label {
     display: block;
     margin-bottom: 3px;
@@ -326,6 +327,7 @@
     font-weight: 800;
     text-align: center;
   }
+  .farol-legenda.chamada-perdida { color: #e2574c; }
   .pulos {
     margin: -7px 0 14px;
     color: #193768;
@@ -563,6 +565,7 @@
   var ultimaChamadaAlertada = 0;
   var cooldownInterval = null, cooldownAte = 0;
   var chamadaInterval = null, chamadaAte = 0;
+  var chamadaStatusPoll = null, chamadaStatusPollPlaca = '';
 
   function formatarContagem(ms) {
     var total = Math.max(0, Math.ceil(ms / 1000));
@@ -573,12 +576,73 @@
 
   function aplicarFarol(anelId, legendaId, farol) {
     var anel = $(anelId);
-    anel.classList.remove('farol-verde', 'farol-amarelo', 'farol-cooldown');
+    anel.classList.remove('farol-verde', 'farol-amarelo', 'farol-cooldown', 'farol-chamada-perdida');
+    $(legendaId).classList.remove('chamada-perdida');
     var verde = farol === 'verde';
     anel.classList.add(verde ? 'farol-verde' : 'farol-amarelo');
     $(legendaId).textContent = verde
       ? 'Disponibilidade confirmada'
       : 'Disponibilidade sujeita a confirmação';
+  }
+
+  function aplicarChamadaPerdida(contagem) {
+    var anel = $('f1Anel');
+    var legenda = $('f1FarolLegenda');
+    anel.classList.remove('farol-verde', 'farol-amarelo', 'farol-cooldown');
+    anel.classList.add('farol-chamada-perdida');
+    legenda.classList.add('chamada-perdida');
+    legenda.textContent = 'Chamada ' + contagem + '/3 — chamando o próximo';
+  }
+
+  function salvarPosicaoDaChamada(dados) {
+    var chamadas = Number(dados.chamada_count || dados.chamadas_guiche || 0);
+    var ts = Number(dados.ultima_chamada_ts);
+    var posicao = Number(dados.posicao);
+    if (!chamadas || chamadas >= 3 || !ts || !Number.isInteger(posicao) || posicao < 1) return;
+    try {
+      var chave = 'fila_chamada_posicao_' + normalizarPlaca(dados.placa);
+      var salvo = JSON.parse(localStorage.getItem(chave) || 'null');
+      if (salvo && salvo.chamada_count === chamadas && salvo.ultima_chamada_ts === ts) return;
+      localStorage.setItem(chave, JSON.stringify({
+        chamada_count: chamadas,
+        ultima_chamada_ts: ts,
+        posicao: posicao
+      }));
+    } catch (e) {}
+  }
+
+  function posicaoDaChamadaSalva(dados) {
+    try {
+      var chave = 'fila_chamada_posicao_' + normalizarPlaca(dados.placa);
+      var salvo = JSON.parse(localStorage.getItem(chave) || 'null');
+      var chamadas = Number(dados.chamada_count || dados.chamadas_guiche || 0);
+      var ts = Number(dados.ultima_chamada_ts);
+      if (salvo && salvo.chamada_count === chamadas && salvo.ultima_chamada_ts === ts &&
+          Number.isInteger(salvo.posicao) && salvo.posicao > 0) return salvo.posicao;
+    } catch (e) {}
+    return dados.posicao || '-';
+  }
+
+  function controlarConsultaChamadaPerdida(dados, status) {
+    var chamadas = Number(dados.chamada_count || dados.chamadas_guiche || 0);
+    var deveConsultar = status === 'fila_1' && dados.chamada_expirada &&
+      chamadas >= 1 && chamadas < 3;
+    if (!deveConsultar) {
+      if (chamadaStatusPoll) clearInterval(chamadaStatusPoll);
+      chamadaStatusPoll = null;
+      chamadaStatusPollPlaca = '';
+      return;
+    }
+
+    var placa = normalizarPlaca(dados.placa);
+    if (chamadaStatusPoll && chamadaStatusPollPlaca === placa) return;
+    if (chamadaStatusPoll) clearInterval(chamadaStatusPoll);
+    chamadaStatusPollPlaca = placa;
+    chamadaStatusPoll = setInterval(function () {
+      if (!document.hidden && filaPlacaMonitorada === chamadaStatusPollPlaca) {
+        consultarStatusPlaca(chamadaStatusPollPlaca, true);
+      }
+    }, 5000);
   }
 
   function textoPulos(total) {
@@ -859,7 +923,10 @@
     }
     if (cooldownInterval) clearInterval(cooldownInterval);
     if (chamadaInterval) clearInterval(chamadaInterval);
+    if (chamadaStatusPoll) clearInterval(chamadaStatusPoll);
     cooldownInterval = chamadaInterval = null;
+    chamadaStatusPoll = null;
+    chamadaStatusPollPlaca = '';
     filaPlacaMonitorada = '';
     esconderAviso();
     cancelarPush();
@@ -929,12 +996,14 @@
   // Renderiza o estado exato retornado pelo backend para a placa
   function aplicarEstado(dados) {
     if (dados.cooldown_ativo) {
+      controlarConsultaChamadaPerdida(dados, 'cooldown');
       iniciarCooldown(dados);
       return;
     }
 
     // 1. Se houver bloqueio de acesso remoto aplicado pelo faturista
     if (dados.bloqueado_remoto) {
+      controlarConsultaChamadaPerdida(dados, 'bloqueado');
       iniciarMonitoramento(dados.placa);
       return erro(
         dados.motivo_bloqueio || 'Acesso remoto temporariamente suspenso.',
@@ -943,6 +1012,7 @@
     }
 
     var st = (dados.status || 'vazio').toLowerCase();
+    controlarConsultaChamadaPerdida(dados, st);
 
     // ESTADO: VAZIO -> libera formulário para entrar na Fila 1
     if (st === 'vazio') {
@@ -975,7 +1045,12 @@
 
     // ESTADO: FILA 1 (aguardando ou chamado no guichê)
     if (st === 'fila_1' || st === 'chamado_guiche') {
-      $('f1Pos').textContent = (dados.posicao || '-') + 'º';
+      if (st === 'chamado_guiche') salvarPosicaoDaChamada(dados);
+      var chamadas = Number(dados.chamada_count || dados.chamadas_guiche || 0);
+      var chamadaPerdidaAtiva = st === 'fila_1' && dados.chamada_perdida_ativa;
+      $('f1Pos').textContent = (chamadaPerdidaAtiva
+        ? posicaoDaChamadaSalva(dados)
+        : (dados.posicao || '-')) + 'º';
       $('f1Previsao').textContent = dados.previsao_minutos != null
         ? 'Previsão estimada: ~' + dados.previsao_minutos + ' min'
         : 'Previsão em cálculo conforme ritmo do guichê';
@@ -984,13 +1059,13 @@
       $('f1Pedido').textContent = dados.pedido || '-';
       $('f1Hora').textContent = dados.registrado_em || '-';
 
-      var chamadas = Number(dados.chamada_count || dados.chamadas_guiche || 0);
       iniciarCronometroChamada(dados);
-      aplicarFarol('f1Anel', 'f1FarolLegenda', dados.farol);
+      if (chamadaPerdidaAtiva) aplicarChamadaPerdida(chamadas);
+      else aplicarFarol('f1Anel', 'f1FarolLegenda', dados.farol);
       $('f1Pulos').textContent = textoPulos(dados.pulos);
 
       var boxCh = $('boxChamadaGuiche');
-      if (st === 'chamado_guiche' || chamadas > 0) {
+      if (st === 'chamado_guiche') {
         boxCh.textContent = 'ATENÇÃO! Chamada ' + Math.max(1, chamadas) + ' de 3 no guichê! Apresente-se agora na expedição.';
         boxCh.classList.remove('hidden');
         if (chamadas > ultimaChamadaAlertada) {
