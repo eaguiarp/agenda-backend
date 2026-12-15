@@ -159,18 +159,21 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
   const router = express.Router();
   const filaSseClients = new Set();
 
-  async function broadcastFilaUpdate(type, placa) {
+  async function broadcastFilaUpdate(type, placa, paraTodos = false) {
     const placaNormalizada = placa ? normPlaca(placa) : null;
-    const base = {
-      type,
-      placa: placaNormalizada,
-      ts: Date.now()
-    };
+    const ts = Date.now();
+    const base = { type, placa: placaNormalizada, ts };
 
     for (const client of Array.from(filaSseClients)) {
-      if (placaNormalizada && client.placa && client.placa !== placaNormalizada) continue;
+      if (!paraTodos && placaNormalizada && client.placa && client.placa !== placaNormalizada) continue;
       try {
-        const payload = { ...base };
+        const payload = paraTodos
+          ? { type, placa: null, ts }
+          : { ...base };
+        if (paraTodos) {
+          client.res.write(`event: fila-update\ndata: ${JSON.stringify(payload)}\n\n`);
+          continue;
+        }
         if (client.placa) {
           const estado = await montarEstado(pool, client.placa);
           payload.pulos = estado.pulos;
@@ -189,10 +192,13 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
   }
 
   function broadcastChamada(evento, chamada) {
-    const message = `event: ${evento}\ndata: ${JSON.stringify(chamada)}\n\n`;
+    const placaChamada = normPlaca(chamada.placa);
     for (const client of Array.from(filaSseClients)) {
-      if (client.placa && client.placa !== chamada.placa) continue;
       try {
+        const payload = !client.placa || client.placa === placaChamada
+          ? chamada
+          : { ts: chamada.ts, replay: chamada.replay || false };
+        const message = `event: ${evento}\ndata: ${JSON.stringify(payload)}\n\n`;
         client.res.write(message);
       } catch (e) {
         clearInterval(client.heartbeat);
@@ -741,16 +747,7 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       r.status_alterado_por === 'sistema' &&
       typeof r.motivo === 'string' &&
       r.motivo.startsWith('Sem atendimento à chamada ');
-    let chamadaPerdidaAtiva = false;
-    if (chamadaExpirada) {
-      const proximaChamada = await db.query(`
-        SELECT EXISTS (
-          SELECT 1 FROM fila_motoristas
-           WHERE id <> $1 AND status = 'chamado_guiche'
-        ) AS existe
-      `, [r.id]);
-      chamadaPerdidaAtiva = proximaChamada.rows[0].existe;
-    }
+    const chamadaPerdidaAtiva = chamadaExpirada;
 
     let posicao = null;
     let previsao = null;
@@ -906,7 +903,6 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       }
     } else {
       try {
-        await processarCiclo();
         estadoInicial = await montarEstado(pool, placa);
       } catch (e) {
         responderErro(res, e, 'fila eventos motorista');
@@ -1025,7 +1021,6 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
       if (!RE_PLACA.test(placa)) {
         return res.status(400).json({ erro: 'Placa inválida. Exemplos: ABC1234 ou ABC1D23.' });
       }
-      await processarCiclo();
       res.json(await montarEstado(pool, placa));
     } catch (e) {
       responderErro(res, e, 'fila meu-status');
@@ -1748,8 +1743,9 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
             tag: 'fila-chamada'
           });
         }
-        broadcastFilaUpdate('status', placaAtual);
-        if (novo === 'chamado_guiche' || novo === 'chamado_carga') {
+        const chamadaEmitida = novo === 'chamado_guiche' || novo === 'chamado_carga';
+        broadcastFilaUpdate('status', placaAtual, chamadaEmitida);
+        if (chamadaEmitida) {
           broadcastChamada(novo === 'chamado_carga' ? 'carga-call' : 'guiche-call', {
             id,
             placa: normPlaca(placaAtual),

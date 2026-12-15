@@ -565,7 +565,8 @@
   var ultimaChamadaAlertada = 0;
   var cooldownInterval = null, cooldownAte = 0;
   var chamadaInterval = null, chamadaAte = 0;
-  var chamadaStatusPoll = null, chamadaStatusPollPlaca = '';
+  var placaComEstadoValido = '';
+  var statusConsultaSeq = 0;
 
   function formatarContagem(ms) {
     var total = Math.max(0, Math.ceil(ms / 1000));
@@ -623,28 +624,6 @@
     return dados.posicao || '-';
   }
 
-  function controlarConsultaChamadaPerdida(dados, status) {
-    var chamadas = Number(dados.chamada_count || dados.chamadas_guiche || 0);
-    var deveConsultar = status === 'fila_1' && dados.chamada_expirada &&
-      chamadas >= 1 && chamadas < 3;
-    if (!deveConsultar) {
-      if (chamadaStatusPoll) clearInterval(chamadaStatusPoll);
-      chamadaStatusPoll = null;
-      chamadaStatusPollPlaca = '';
-      return;
-    }
-
-    var placa = normalizarPlaca(dados.placa);
-    if (chamadaStatusPoll && chamadaStatusPollPlaca === placa) return;
-    if (chamadaStatusPoll) clearInterval(chamadaStatusPoll);
-    chamadaStatusPollPlaca = placa;
-    chamadaStatusPoll = setInterval(function () {
-      if (!document.hidden && filaPlacaMonitorada === chamadaStatusPollPlaca) {
-        consultarStatusPlaca(chamadaStatusPollPlaca, true);
-      }
-    }, 5000);
-  }
-
   function textoPulos(total) {
     var pulos = Number(total) || 0;
     return pulos + (pulos === 1 ? ' chamada sem atendimento' : ' chamadas sem atendimento') +
@@ -685,24 +664,6 @@
     if (!chamadaAtiva) {
       $('f1Chamadas').textContent = count + ' / 3';
       return;
-    }
-    if (r.status === 429 && r.j && r.j.cooldown_ativo) {
-      salvarPerfil(placa, nome);
-      aplicarEstado({
-        status: 'vazio',
-        placa: placa,
-        cooldown_ativo: true,
-        cooldown_restante_ms: r.j.cooldown_restante_ms,
-        cooldown_ate_ts: r.j.cooldown_ate_ts,
-        pode_desfazer: false
-      });
-      return;
-    }
-    if (r.j && r.j.exige_justificativa_terceiro) {
-      $('celularTerceiro').checked = true;
-      $('justificativaBox').classList.remove('hidden');
-      $('justificativaTerceiro').required = true;
-      $('justificativaTerceiro').focus();
     }
     chamadaAte = Number(dados.ultima_chamada_ts) + Number(dados.janela_chamada_seg || 120) * 1000;
     function atualizar() {
@@ -923,11 +884,10 @@
     }
     if (cooldownInterval) clearInterval(cooldownInterval);
     if (chamadaInterval) clearInterval(chamadaInterval);
-    if (chamadaStatusPoll) clearInterval(chamadaStatusPoll);
     cooldownInterval = chamadaInterval = null;
-    chamadaStatusPoll = null;
-    chamadaStatusPollPlaca = '';
     filaPlacaMonitorada = '';
+    placaComEstadoValido = '';
+    statusConsultaSeq += 1;
     esconderAviso();
     cancelarPush();
     try { localStorage.removeItem('fila_motorista_perfil'); } catch (e) {}
@@ -975,13 +935,23 @@
     filaEventSource.addEventListener('fila-update', function () {
       consultarStatusPlaca(filaPlacaMonitorada, true);
     });
-    filaEventSource.addEventListener('guiche-call', function () {
-      alertar('guiche');
+    function atualizarChamada(event, tipo) {
+      var dadosChamada;
+      try {
+        dadosChamada = JSON.parse(event.data);
+      } catch (e) {
+        console.error('Evento SSE de chamada inválido:', e);
+      }
+      if (dadosChamada && normalizarPlaca(dadosChamada.placa) === filaPlacaMonitorada) {
+        alertar(tipo);
+      }
       consultarStatusPlaca(filaPlacaMonitorada, true);
+    }
+    filaEventSource.addEventListener('guiche-call', function (event) {
+      atualizarChamada(event, 'guiche');
     });
-    filaEventSource.addEventListener('carga-call', function () {
-      alertar('carga');
-      consultarStatusPlaca(filaPlacaMonitorada, true);
+    filaEventSource.addEventListener('carga-call', function (event) {
+      atualizarChamada(event, 'carga');
     });
     filaEventSource.addEventListener('aviso', function (event) {
       try { mostrarAviso(JSON.parse(event.data)); } catch (e) {}
@@ -995,15 +965,15 @@
 
   // Renderiza o estado exato retornado pelo backend para a placa
   function aplicarEstado(dados) {
+    statusConsultaSeq += 1;
+    if (dados && dados.placa) placaComEstadoValido = normalizarPlaca(dados.placa);
     if (dados.cooldown_ativo) {
-      controlarConsultaChamadaPerdida(dados, 'cooldown');
       iniciarCooldown(dados);
       return;
     }
 
     // 1. Se houver bloqueio de acesso remoto aplicado pelo faturista
     if (dados.bloqueado_remoto) {
-      controlarConsultaChamadaPerdida(dados, 'bloqueado');
       iniciarMonitoramento(dados.placa);
       return erro(
         dados.motivo_bloqueio || 'Acesso remoto temporariamente suspenso.',
@@ -1012,7 +982,6 @@
     }
 
     var st = (dados.status || 'vazio').toLowerCase();
-    controlarConsultaChamadaPerdida(dados, st);
 
     // ESTADO: VAZIO -> libera formulário para entrar na Fila 1
     if (st === 'vazio') {
@@ -1132,14 +1101,21 @@
       mostrar('form');
       return;
     }
-    if (!silencioso) mostrar('carregando');
+    var consultaSeq = ++statusConsultaSeq;
+    if (!silencioso && placaComEstadoValido !== p) mostrar('carregando');
     apiGet('/api/fila/meu-status?placa=' + encodeURIComponent(p))
       .then(function (r) {
+        if (consultaSeq !== statusConsultaSeq) return;
         if (r.status === 200) aplicarEstado(r.j);
-        else if (!silencioso) erro(r.j.erro || 'Não foi possível consultar o status.');
+        else if (!silencioso && placaComEstadoValido !== p) {
+          erro(r.j.erro || 'Não foi possível consultar o status.');
+        }
       })
       .catch(function () {
-        if (!silencioso) erro('Sem conexão com o servidor. Verifique sua internet.');
+        if (consultaSeq !== statusConsultaSeq) return;
+        if (!silencioso && placaComEstadoValido !== p) {
+          erro('Sem conexão com o servidor. Verifique sua internet.');
+        }
       });
   }
 
