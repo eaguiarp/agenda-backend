@@ -156,6 +156,7 @@
           <th>Placa</th>
           <th>Motorista</th>
           <th>Pedido</th>
+          <th>Ações</th>
           <th>Produto / paletes</th>
           <th>Farol</th>
           <th>Cadastro terceiro</th>
@@ -163,7 +164,6 @@
           <th>Chamadas / prazo</th>
           <th>Entrega / Tempo</th>
           <th>Última ação</th>
-          <th>Ações</th>
         </tr>
       </thead>
       <tbody id="corpo"></tbody>
@@ -568,6 +568,18 @@
       celula(tr, it.placa, 'placa');
       celula(tr, it.nome);
       celula(tr, it.pedido || '—');
+
+      var tdA = document.createElement('td');
+      tdA.className = 'acoes';
+      acoesParaItem(it).forEach(function (a) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = a[1];
+        b.onclick = function () { alterar(it.id, a[0]); };
+        tdA.appendChild(b);
+      });
+      tr.appendChild(tdA);
+
       celula(tr, it.produto_codigo
         ? it.produto_codigo + ' · ' + (it.quantidade_paletes || 0) + ' palete(s)'
         : '—');
@@ -612,17 +624,6 @@
       celula(tr, it.alterado_hora
         ? it.alterado_hora + ' · ' + (it.status_alterado_por || '') + (it.motivo ? ' · ' + it.motivo : '')
         : '');
-
-      var tdA = document.createElement('td');
-      tdA.className = 'acoes';
-      acoesParaItem(it).forEach(function (a) {
-        var b = document.createElement('button');
-        b.type = 'button';
-        b.textContent = a[1];
-        b.onclick = function () { alterar(it.id, a[0]); };
-        tdA.appendChild(b);
-      });
-      tr.appendChild(tdA);
       corpo.appendChild(tr);
     });
   }
