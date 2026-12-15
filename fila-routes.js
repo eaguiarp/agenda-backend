@@ -1509,7 +1509,11 @@ module.exports = function montarFila(app, pool, verificarAcesso) {
                 ${fmt('entrega_concluida_em', 'HH24:MI:SS')} AS entrega_hora,
                 duracao_minutos, alerta_tempo,
                 ${fmt('status_alterado_em', 'HH24:MI:SS')} AS alterado_hora,
-                status_alterado_por
+                status_alterado_por,
+                EXISTS (
+                  SELECT 1 FROM fila_bloqueios b
+                   WHERE b.placa = fila_motoristas.placa AND b.ate > now()
+                ) AS bloqueio_ativo
            FROM fila_motoristas
           WHERE status = ANY($2::text[])
              OR data_fila = COALESCE($1::date, (now() AT TIME ZONE '${TZ}')::date)

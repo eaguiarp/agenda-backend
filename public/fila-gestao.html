@@ -39,6 +39,7 @@
   .alerta-vermelho { background:color-mix(in srgb, var(--err) 16%, transparent); color:var(--err); font-weight:800; }
   tr.inativo td { opacity:.6; }
   td.acoes button { padding:5px 8px; font-size:13px; margin-right:4px; }
+  td.acoes button.btn-desbloquear { background:var(--pri); color:#193768; border-color:var(--pri); font-weight:700; }
   #info { color:var(--neutral); font-size:13px; margin:0; }
   #erro { color:var(--err); margin:8px 0; font-weight:600; }
   .hidden { display:none !important; }
@@ -428,6 +429,7 @@
         $('bPlaca').value = '';
         $('bMotivo').value = '';
         carregarBloqueios();
+        carregar();
       })
       .catch(function () { alert('Sem conexão com o servidor.'); });
   });
@@ -440,6 +442,7 @@
       .then(function (r) {
         if (r.s !== 200 || r.j.erro) return alert(r.j.erro || 'Não foi possível desbloquear.');
         carregarBloqueios();
+        carregar();
       })
       .catch(function () { alert('Sem conexão com o servidor.'); });
   }
@@ -547,7 +550,7 @@
     if (abaAtual === 'auditoria') {
       return itensCache.filter(function (i) {
         return i.alerta_tempo === 'vermelho' || i.alerta_tempo === 'amarelo' ||
-          i.status === 'ausente' || Boolean(i.justificativa_terceiro);
+          i.status === 'ausente' || Boolean(i.justificativa_terceiro) || Boolean(i.bloqueio_ativo);
       });
     }
     return itensCache;
@@ -578,6 +581,15 @@
         b.onclick = function () { alterar(it.id, a[0]); };
         tdA.appendChild(b);
       });
+      if (it.bloqueio_ativo) {
+        var btnDesbloquear = document.createElement('button');
+        btnDesbloquear.type = 'button';
+        btnDesbloquear.className = 'btn-desbloquear';
+        btnDesbloquear.textContent = 'Desbloquear';
+        btnDesbloquear.setAttribute('aria-label', 'Desbloquear placa ' + it.placa);
+        btnDesbloquear.onclick = function () { desbloquear(it.placa); };
+        tdA.appendChild(btnDesbloquear);
+      }
       tr.appendChild(tdA);
 
       celula(tr, it.produto_codigo
